@@ -318,6 +318,192 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     return write_checkpoint(dir, c, ts);
 }
 
+/* ------------------------------------------------------------------ mistrallarge5: NemoChonk */
+
+/* NemoChonk-Nano (`mistrallarge5`) as Mistral ships it: params.json (no config.json),
+ * consolidated.safetensors with the routed experts packed MXFP4 (U8 codes [N, K/2], U8 e8m0 scales
+ * [N, K/32], params.json's `converted.PackMxfp4RoutedExperts`), and the one-layer MTP head. The
+ * plugin fixes the sparse attention's geometry (3072 wide, 16 query heads x 256, one 256 KV head,
+ * a 4 x 128 indexer, top-2048), so those widths are the release's; the rest is cut down. The pattern holds
+ * every block kind: GDP + dense, GDP alone, SDSA + shortcut MoE, GDP + shortcut MoE, GDP + dense. */
+struct MistralLarge5 {
+    std::string pattern = "M-M*EMEM-";
+    int64_t dim = 3072, vocab = 320, ctx = 4096, ffn = 256;
+    int64_t gdp_heads = 2, gdp_k = 64, gdp_v = 32, householder = 3, conv = 4;
+    int64_t experts = 8, top_k = 2, latent = 128, expert_ff = 256;
+    bool     mtp = true;
+    float    branch = 0.5f, head = 2.0f;        /* see Gains */
+    float    a_log = 0.0f, dt_bias = 0.0f;      /* the GDP decay's centres (Qwen35::a_log) */
+    uint64_t seed = 5;
+};
+
+/* A packed MXFP4 weight [n, k] and its e8m0 scales: random codes, every block at 2^`exp2`. */
+inline void mxfp4_pair(std::vector<Tensor>& ts, const std::string& name, int64_t n, int64_t k,
+                       Rng& r, int exp2) {
+    Tensor w{ name, "U8", { n, k / 2 }, {} };
+    w.bytes.resize((size_t)(n * k / 2));
+    for (uint8_t& b : w.bytes) b = (uint8_t)(r.next() >> 56);
+    Tensor e{ name + "_scale", "U8", { n, k / 32 }, {} };
+    e.bytes.assign((size_t)(n * k / 32), (uint8_t)(127 + exp2));
+    ts.push_back(std::move(w));
+    ts.push_back(std::move(e));
+}
+
+inline bool write_mistrallarge5(const std::string& dir, const MistralLarge5& s) {
+    Rng r(s.seed);
+    const int64_t D = s.dim, H = s.gdp_heads, n = s.householder;
+    constexpr int64_t kQ = 16 * 256, kKv = 256, kIdx = 128, kIdxHeads = 4;
+    std::string sharing;
+    for (size_t i = 0; i < s.pattern.size(); ++i)
+        sharing += std::string(i ? "," : "") + (s.pattern[i] == '*' ? "full" : "off");
+    Json c;
+    c["dim"] = D;
+    c["n_layers"] = (int64_t)s.pattern.size();
+    c["head_dim"] = 256;
+    c["hidden_dim"] = s.ffn;
+    c["n_heads"] = 16;
+    c["n_kv_heads"] = 1;
+    c["rope_theta"] = 10000.0;
+    c["norm_eps"] = 1e-5;
+    c["vocab_size"] = s.vocab;
+    c["tied_embeddings"] = false;
+    c["max_position_embeddings"] = s.ctx;
+    c["nope"] = "nope";
+    c["ssmax_scaling"] = false;
+    c["lerope"] = false;
+    c["dsa"] = { { "topk", 2048 }, { "n_heads", kIdxHeads }, { "head_dim", kIdx },
+                 { "rope_head_dim", 0 }, { "match_nope", true }, { "ssmax_scaling", false },
+                 { "norm_eps", 1e-6 }, { "sharing", sharing }, { "fp8_indexer", true },
+                 { "fp8_kv_cache", true } };
+    c["moe"] = { { "route_every_n", 1 }, { "num_experts", s.experts },
+                 { "num_experts_per_tok", s.top_k }, { "num_expert_groups", 1 },
+                 { "num_expert_groups_per_tok", 1 }, { "routed_scale", 3.16 },
+                 { "expert_hidden_dim", s.expert_ff }, { "num_shared_experts", 1 },
+                 { "expert_latent_dim", s.latent }, { "expert_latent_rms_norm", true },
+                 { "shortcut_moe_pos1", true }, { "experts_fake_quant", "mxfp4" },
+                 { "renorm_strategy", "NORMALIZED_SIGMOID" }, { "use_load_balancing_bias", true },
+                 { "router_bias_space", "score" } };
+    if (s.mtp)
+        c["mtp"] = { { "n_layers", 1 }, { "depth", 3 }, { "norm_strategy", "megatron" },
+                     { "is_moe", true }, { "nope", "nope" }, { "shortcut_moe", true } };
+    c["hybrid_layer_pattern"] = s.pattern;
+    c["layer_naming_convention"] = "megatron";
+    c["ffn_type"] = "squared_relu";
+    c["squared_relu_tanh_clamp_scale"] = 16.0;
+    c["unemb_logits_in_fp32"] = true;
+    c["gdp"] = { { "n_qk_heads", H }, { "n_v_heads", H }, { "qk_head_dim", s.gdp_k },
+                 { "v_head_dim", s.gdp_v }, { "conv_kernel_size", s.conv },
+                 { "output_gate", "mamba2" },
+                 { "decay", { { "activation", "softplus" }, { "lower_bound", nullptr } } },
+                 { "num_householder", n } };
+    c["residual"] = { { "residual_discount", nullptr },
+                      { "wide_residual", { { "num_residuals", 3 }, { "wide_embedding", false },
+                                           { "write_init_scale", 0.01 },
+                                           { "retention", { { "init", 0.999 },
+                                                            { "max_forget", 0.1 } } } } } };
+    c["converted"] = { { "PackMxfp4RoutedExperts", true } };
+
+    std::vector<Tensor> ts;
+    auto gain = [&](const std::string& name, int64_t w) {
+        ts.push_back(noise(name, { w }, r, 0.1f, 1.0f));
+    };
+    /* The wide residual's logits: each stream read and written about equally. */
+    auto conn = [&](const std::string& p, bool write) {
+        ts.push_back(noise(p + "reader.read_logit", { 3 }, r, 0.5f));
+        if (!write) return;
+        ts.push_back(noise(p + "writer.write_logit", { 3 }, r, 0.5f));
+        ts.push_back(noise(p + "writer.discount.retention_logit", { 3 }, r, 0.5f, 3.0f));
+    };
+    auto sdsa = [&](const std::string& p) {
+        ts.push_back(linear(p + "attention.wq.weight", kQ, D, r));
+        ts.push_back(linear(p + "attention.wk.weight", kKv, D, r));
+        ts.push_back(linear(p + "attention.wv.weight", kKv, D, r));
+        ts.push_back(linear(p + "attention.wo.weight", D, kQ, r, s.branch));
+        ts.push_back(linear(p + "attention.indexer.wq_b.weight", kIdxHeads * kIdx, D, r));
+        ts.push_back(linear(p + "attention.indexer.wk.weight", kIdx, D, r));
+        ts.push_back(linear(p + "attention.indexer.weights_proj.weight", kIdxHeads, D, r));
+        gain(p + "attention.indexer.q_input_norm.weight", D);
+        ts.push_back(noise(p + "attention.indexer.q_input_norm.bias", { D }, r, 0.1f));
+        gain(p + "attention.indexer.k_norm.weight", kIdx);
+        ts.push_back(noise(p + "attention.indexer.k_norm.bias", { kIdx }, r, 0.1f));
+    };
+    auto moe = [&](const std::string& p) {
+        gain(p + "shortcut_moe_pre_norm.weight", D);
+        ts.push_back(linear(p + "gate.weight", s.experts, D, r));
+        ts.push_back(noise(p + "router_biases", { s.experts }, r, 0.1f, 0.0f, "F32"));
+        ts.push_back(linear(p + "routed_expert_down_proj.weight", s.latent, D, r));
+        gain(p + "routed_expert_norm.weight", s.latent);
+        ts.push_back(linear(p + "routed_expert_up_proj.weight", D, s.latent, r, s.branch));
+        for (int64_t e = 0; e < s.experts; ++e) {
+            const std::string x = p + "experts." + std::to_string(e) + ".";
+            /* fp4 codes average about 2.5 in magnitude; 2^-5 and 2^-6 keep each output's
+             * variance near its input's. */
+            mxfp4_pair(ts, x + "w1.weight", s.expert_ff, s.latent, r, -5);
+            mxfp4_pair(ts, x + "w2.weight", s.latent, s.expert_ff, r, -6);
+        }
+        ts.push_back(linear(p + "shared_experts.w1.weight", s.expert_ff, D, r));
+        ts.push_back(linear(p + "shared_experts.w2.weight", D, s.expert_ff, r, s.branch));
+    };
+
+    ts.push_back(noise("tok_embeddings.weight", { s.vocab, D }, r, 1.0f));
+    for (size_t i = 0; i < s.pattern.size(); ++i) {
+        const char k = s.pattern[i];
+        const std::string p = "layers." + std::to_string(i) + ".";
+        if (k == 'M') {
+            const std::string a = p + "attention.";
+            gain(p + "attention_norm.weight", D);
+            conn(p + "attention_connection.", true);
+            ts.push_back(linear(a + "wq.weight", H * s.gdp_k, D, r));
+            ts.push_back(linear(a + "wk.weight", n * H * s.gdp_k, D, r));
+            ts.push_back(linear(a + "wv.weight", n * H * s.gdp_v, D, r));
+            ts.push_back(linear(a + "wo_gate.weight", H * s.gdp_v, D, r));
+            ts.push_back(linear(a + "w_decay.weight", H, D, r));
+            ts.push_back(linear(a + "w_beta.weight", n * H, D, r));
+            ts.push_back(noise(a + "q_conv1d.weight", { H * s.gdp_k, s.conv }, r, 0.5f));
+            ts.push_back(noise(a + "k_conv1d.weight", { n * H * s.gdp_k, s.conv }, r, 0.5f));
+            ts.push_back(noise(a + "v_conv1d.weight", { n * H * s.gdp_v, s.conv }, r, 0.5f));
+            ts.push_back(noise(a + "decay.A_log", { H }, r, 1.0f, s.a_log));
+            ts.push_back(noise(a + "decay.dt_bias", { H }, r, 0.5f, s.dt_bias));
+            gain(a + "o_norm.weight", H * s.gdp_v);
+            ts.push_back(linear(a + "wo.weight", D, H * s.gdp_v, r, s.branch));
+        } else if (k == '*') {
+            gain(p + "attention_norm.weight", D);
+            conn(p + "attention_connection.", true);
+            sdsa(p);
+        } else if (k == '-') {
+            gain(p + "ffn_norm.weight", D);
+            conn(p + "ffn_connection.", true);
+            ts.push_back(linear(p + "ffn.ffn.w1.weight", s.ffn, D, r));
+            ts.push_back(linear(p + "ffn.ffn.w2.weight", D, s.ffn, r, s.branch));
+        } else {
+            /* E: the shortcut MoE, stored under its mixer's index, read from the residual by its
+             * own reader and written by the mixer's FFN connection. */
+            const std::string q = "layers." + std::to_string(i - 1) + ".";
+            gain(q + "ffn_norm.weight", D);
+            conn(q + "ffn_connection.", true);
+            ts.push_back(noise(q + "shortcut_moe_reader.read_logit", { 3 }, r, 0.5f));
+            moe(q);
+        }
+    }
+    ts.push_back(noise("wide_residual_readout.read_logit", { 3 }, r, 0.5f));
+    gain("norm.weight", D);
+    ts.push_back(linear("output.weight", s.vocab, D, r, s.head));
+    if (s.mtp) {
+        ts.push_back(linear("mtp_linear.weight", D, 2 * D, r));
+        gain("mtp_norm.weight", D);
+        gain("mtp_norm_e.weight", D);
+        gain("mtp_norm_h.weight", D);
+        const std::string p = "mtp_layers.0.";
+        gain(p + "attention_norm.weight", D);
+        gain(p + "ffn_norm.weight", D);
+        sdsa(p);
+        moe(p);
+    }
+    return write_text(dir + "/params.json", c.dump(2)) &&
+           write_safetensors(dir + "/consolidated.safetensors", ts) &&
+           write_text(dir + "/tokenizer.json", tokenizer_json());
+}
+
 /* ------------------------------------------------------------------ lfm2: attention + conv */
 
 /* LFM2 (`lfm2`, served by lfm2_bf16): short gated convolutions and full attention as layer_types

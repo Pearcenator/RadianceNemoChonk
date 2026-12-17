@@ -61,7 +61,7 @@ set(RAD_SUITE_SCHED_TESTS
     audio_gen_test gen_test sched_test shape_test video_gen_test)
 set(RAD_SUITE_E2E_TESTS
     engine_e2e_test convert_test clef_decision_test laya_decision_test readout_decision_test
-    spark25_convert_test modernbert_e2e_test)
+    spark25_convert_test modernbert_e2e_test mistrallarge5_e2e_test)
 set(RAD_SUITE_LEGACY_TESTS
     chatparse_test chatparse_gemma4_test chatparse_inkling2_test)
 set(RAD_SUITE_TOOLS_TESTS
@@ -908,7 +908,8 @@ endif()
 
 # ================================================================== whole models on the CPU
 set(RAD_E2E_DEPS radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 lfm2_bf16 lfm3_bf16 gemma4 gemma4_bf16
-                 llama_fp8 qwenimage21 qwen3_embed qwen3asr_bf16 spark25_bf16 clef laya readout_bf16 modernbert inkling2)
+                 llama_fp8 qwenimage21 qwen3_embed qwen3asr_bf16 spark25_bf16 clef laya readout_bf16 modernbert inkling2
+                 mistrallarge5)
 if(TARGET libavx)
   list(APPEND RAD_E2E_DEPS libavx)
 endif()
@@ -933,7 +934,7 @@ if(TARGET generator_lora_engine_test)
   add_dependencies(generator_lora_engine_test rad-convert libref libquant qwenimage21)
   set_tests_properties(generator_lora_engine_test PROPERTIES LABELS "e2e" TIMEOUT 90)
 endif()
-foreach(_e2e engine_e2e_test convert_test spark25_convert_test
+foreach(_e2e engine_e2e_test convert_test spark25_convert_test mistrallarge5_e2e_test
              clef_decision_test laya_decision_test readout_decision_test modernbert_e2e_test)
   if(TEST ${_e2e})
     set_tests_properties(${_e2e} PROPERTIES LABELS "e2e" TIMEOUT 300)
