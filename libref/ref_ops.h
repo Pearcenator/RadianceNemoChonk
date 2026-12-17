@@ -75,6 +75,8 @@ REF_OP_DECL(ref_mhc_collapse);
 REF_OP_DECL(ref_kda_update);
 REF_OP_DECL(ref_rda_v_scale);
 REF_OP_DECL(ref_ssd_update);
+REF_OP_DECL(ref_gdp_update);
+REF_OP_DECL(ref_gdp_chunk);
 REF_OP_DECL(ref_hc_read);
 REF_OP_DECL(ref_hc_write);
 REF_OP_DECL(ref_hc_write_read);
@@ -136,6 +138,7 @@ REF_OP_DECL(ref_pool_rows);
 REF_OP_DECL(ref_pool_cols);
 REF_OP_DECL(ref_point_fourier);
 REF_OP_DECL(ref_relu);
+REF_OP_DECL(ref_relu2_clamped);
 REF_OP_DECL(ref_clamp);
 REF_OP_DECL(ref_conv2d);
 REF_OP_DECL(ref_conv2d_unfold);
@@ -469,6 +472,11 @@ REF_OP_DECL(ref_dsa_token_score);
 REF_OP_DECL(ref_dsa_token_select);
 REF_OP_DECL(ref_mla_attn_sparse);
 
+/* NemoChonk sparse attention (ref_sdsa.cpp) */
+REF_OP_DECL(ref_dsa_quant);
+REF_OP_DECL(ref_kv_store_fp8ds);
+REF_OP_DECL(ref_mqa_attn_sparse);
+
 /* Hy4Flash ops */
 REF_OP_DECL(ref_attn_kv_sink);
 REF_OP_DECL(ref_dfly_sel);
@@ -494,6 +502,10 @@ REF_OP_DECL(ref_mla_kv_split);
 REF_OP_DECL(ref_mla_project_kv);
 REF_OP_DECL(ref_rmsnorm_ihc_junction);
 REF_OP_DECL(ref_swiglu_clamped_had_quant_i8g);
+
+/* NemoChonk's wide residual (ref_wres.cpp) */
+REF_OP_DECL(ref_wres_read);
+REF_OP_DECL(ref_wres_write);
 
 #undef REF_OP_DECL
 

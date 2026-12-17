@@ -1,0 +1,32 @@
+# NemoChonk-Nano-95B-A7B-Preview (Mistral's native release) as stored: arch/mistrallarge5.
+#
+#   rad-convert /srv/models/mistralai/NemoChonk-Nano-95B-A7B-Preview -o nemochonk-nano-native.rad \
+#       --recipe data/recipes/nemochonk-nano-native.recipe --tokenizer <tokenizer.json> \
+#       --chat-template deploy/chat-templates/mistrallarge5.jinja
+#
+# The directory is read as Mistral ships it: params.json (no config.json) for the geometry and the
+# arch id, consolidated.safetensors.index.json for the four shards (core/format/checkpoint.cpp,
+# meta_from_params_json and Import::MistralMx). tekken.json is not read by rad-convert; pass an HF
+# tokenizer.json converted from it.
+#
+# This recipe has no rules on purpose: every weight keeps its stored encoding, which is exactly
+# the native form.
+#   - Routed experts (layers.N.experts.E.w1/w2 and mtp_layers.0.experts.E.*): the packed U8 codes
+#     and U8 E8M0 scales are the planes of fp4_e2m1*e8m0[1x32] byte for byte (nibble order per
+#     nemochonk-ref spec moe.md §6.1, the kMistralMxfp4EvenLowNibble constant), so they are copied, not
+#     re-quantised: bit-exact with the release.
+#   - The trunk (GDP/SDSA projections, dense FFN, shared experts, latent projections, router,
+#     embeddings, output) is BF16 as stored; router_biases stay F32.
+#
+# Inert on purpose: rad-convert's "read by no declared weight" warning names the release tensors
+# no declared weight reads. Expected on that line:
+#   - every `*.qscale_weight` (F32 [N, K/32], 112 tensors): the MX block scales of the trainer's
+#     MXFP8 trunk numerics (moe.md §6.2). The stored trunk is BF16 master weights, served as BF16
+#     here. A later MXFP8 trunk option would declare them; they stay readable in the checkpoint.
+#   - vision_encoder.*, patch_merger.*, pre_mm_projector_norm.*, vision_language_adapter.*: the
+#     Pixtral tower, not served in the text-only port.
+#   - mtp_layers.*, mtp_linear.*, mtp_norm*: the MTP head, not served yet.
+# Any other name on that line is news.
+#
+# A trunk re-encoded to IQ8R (radiance_map.md §4) goes in its own recipe
+# (nemochonk-nano-iq8r.recipe), not here.

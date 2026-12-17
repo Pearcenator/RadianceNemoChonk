@@ -244,6 +244,13 @@ struct MoeQ {
          * the GEMMs squares rather than gates (GateQuant's "relu2"). The routed arm only: such a
          * family's shared expert is the caller's. */
         int     ungated = 0;
+        /* With `ungated`: Mistral's tanh-clamped relu^2 instead of the plain one,
+         * max(c tanh(x / c), 0)^2 at c = relu2_limit (NemoChonk's squared_relu_tanh_clamp_scale,
+         * 16; GateQuant's "relu2" with a limit, op `relu2_clamped`). 0 is unclamped. */
+        double  relu2_limit = 0.0;
+        /* With `relu2_limit`: round the clamp to bf16 before squaring, as the routed experts'
+         * reference does (ML5/moe.py:195-199); 0 squares in f32 and rounds once. */
+        int     relu2_round = 1;
         /* The situ product's caps (GateQuant's situ_beta/situ_linear_beta) when the model's
          * differ from the defaults: 0 leaves the defaults in place. */
         double  situ_gate_cap = 0.0, situ_up_cap = 0.0;
@@ -1004,6 +1011,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * between the GEMMs. */
     const int64_t gu = c.ungated ? 1 : 2;
     const char* const gact = c.ungated ? "relu2" : c.situ ? "situ" : "silu";
+    /* The limit GateQuant takes: SwiGLU's clamp, or for ungated experts the relu^2 tanh clamp. */
+    const double act_limit = c.ungated ? c.relu2_limit : c.swiglu_limit;
     if (c.situ && (c.ungated || c.swiglu_limit > 0 || sh_limit > 0)) {
         fprintf(stderr, "radiance: SiTU experts are gated and unclamped\n");
         return RAD_E_INVAL;
@@ -1014,9 +1023,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return RAD_E_INVAL;
     }
     if (c.ungated && (shared || src.experts_gate_up || src.experts_gate ||
-                      c.swiglu_limit > 0)) {
-        fprintf(stderr, "radiance: ungated experts are served one by one (`up_proj`), unclamped and "
-                        "without a shared arm in this block\n");
+                      c.swiglu_limit > 0 || c.swiglu_step || c.swiglu_alpha > 0)) {
+        fprintf(stderr, "radiance: ungated experts are served one by one (`up_proj`), without a "
+                        "SwiGLU clamp (relu2_limit is theirs) and without a shared arm in this "
+                        "block\n");
+        return RAD_E_INVAL;
+    }
+    if (!std::isfinite(c.relu2_limit) || c.relu2_limit < 0 ||
+        (c.relu2_limit > 0 && !c.ungated)) {
+        fprintf(stderr, "radiance: layer %d: a relu^2 clamp is for ungated experts and finite\n", l);
         return RAD_E_INVAL;
     }
     if (c.router_k && (!c.sigmoid_router || !w.route)) {
@@ -1765,8 +1780,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         gx.w_bf16 = true;
         if (c.situ_gate_cap > 0) gq_exp.situ_beta = c.situ_gate_cap;
         if (c.situ_up_cap > 0) gq_exp.situ_linear_beta = c.situ_up_cap;
+        gq_exp.relu2_round = c.relu2_round != 0;
         RAD_ARCH_TRY(gq_exp.declare(b, gx, w.egu, w.eff, c.n_ff_exp, gact, c.rows * c.top_k,
-                                    true, false, c.swiglu_limit, c.swiglu_step != 0,
+                                    true, false, act_limit, c.swiglu_step != 0,
                                     c.swiglu_alpha));
         op_dn = rw(b, grouped(1, g.n_embd, c.n_ff_exp, "sorted", w_dn.data()),
                    {w.eff.x, w.sorted, w.eoff}, {w.edn});
@@ -1980,8 +1996,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (down_codebook_fp8) down_eff.q8_fed = down_eff.q8_rot = false;
     if (c.situ_gate_cap > 0) gq_exp.situ_beta = c.situ_gate_cap;
     if (c.situ_up_cap > 0) gq_exp.situ_linear_beta = c.situ_up_cap;
+    gq_exp.relu2_round = c.relu2_round != 0;
     RAD_ARCH_TRY(gq_exp.declare(b, g, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
-                                false, rot && (!a8 || down_codebook_fp8), c.swiglu_limit,
+                                false, rot && (!a8 || down_codebook_fp8), act_limit,
                                 c.swiglu_step != 0, c.swiglu_alpha));
     /* Fused routed gate_up + SiLU + FWHT-128 + int8 quantisation (moe_gemm_q_gated) when a single
      * two-class i8a8h cohort has no bias, no clamps, no protected experts, and 128-aligned width.
@@ -2124,8 +2141,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         gx.w_bf16 = true;
         if (c.situ_gate_cap > 0) gq_prot.situ_beta = c.situ_gate_cap;
         if (c.situ_up_cap > 0) gq_prot.situ_linear_beta = c.situ_up_cap;
+        gq_prot.relu2_round = c.relu2_round != 0;
         RAD_ARCH_TRY(gq_prot.declare(b, gx, b_pgu, pff, wp, gact, c.rows * c.top_k, true,
-                                     false, c.swiglu_limit, c.swiglu_step != 0, c.swiglu_alpha));
+                                     false, act_limit, c.swiglu_step != 0, c.swiglu_alpha));
         op_pdn = rw(b, rad_decl_op(b, "moe_gemm",
                            RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
                                       RAD_INT("K", wp), RAD_INT("n_expert", np),

@@ -75,12 +75,14 @@ int         avx_par_force(int threads);
     X(hc_cast_route)        X(hc_cast_add)          X(hc_token_gate_eval)   X(hc_token_gate_pid)  \
     X(hc_token_gate_add)    X(hc_cast_tgate_add)                                                  \
     X(raon_mhc_route)       X(raon_mhc_agg)         X(raon_mhc_mix)                               \
+    X(wres_read)            X(wres_write)                                                         \
     X(layernorm)            X(mhc_pre)              X(mhc_post)             X(mhc_contract)       \
     X(kda_update)           X(mhc_pre_partial)      X(mhc_pre_finish)       X(mhc_head)           \
     X(multimax)             X(router_ernie_topk)                                                  \
     X(vha_postmix)          X(vha_postmix_partial)  X(vha_postmix_finish)                        \
     X(hca_compress)         X(hca_attn)                                                           \
     X(dsa_index_store)      X(dsa_token_score)      X(dsa_token_select)     X(mla_attn_sparse)    \
+    X(dsa_quant)            X(kv_store_fp8ds)       X(mqa_attn_sparse)                            \
     X(swiglu_clamped)       X(ssd_update)                                                         \
     X(swiglu_step)          X(swiglu_oss)           X(moe_bias_add)                               \
     X(router_sigmoid_topk)                                                                        \
@@ -106,7 +108,7 @@ int         avx_par_force(int threads);
     X(sconv_res)                                                                                  \
     X(grid_embed_cpe)       X(grid_embed_pad)       X(window_order)       X(posemb_resample)      \
     X(lili_cand)            X(lili_attn)            X(lili_factor)          X(lili_walk)          \
-    X(attn_res_mix)         X(situ_mul)             X(grid_embed_hw)                              \
+    X(attn_res_mix)         X(situ_mul)             X(grid_embed_hw)        X(relu2_clamped)      \
     X(mul)                  X(silu_mul)             X(gelu_mul)             X(gelu)               \
     X(silu)                 X(sigmoid)              X(logit_softcap)        X(gather_rows)        \
     X(scatter_rows)         X(ngram_ids)            X(ple_conv_bias)                              \
@@ -151,6 +153,8 @@ int         avx_par_force(int threads);
     X(gdn_conv_update_tree) X(gdn_recurrent_update_tree) X(gdn_conv_recurrent_update_tree)        \
     /* ---- Raon Delta Attention (RDA): its recurrence is kda_update's; this is the erase/write V fold */ \
     X(rda_v_scale)                                                                                       \
+    /* ---- gated DeltaProduct (NemoChonk's linear attention) */                                 \
+    X(gdp_update)           X(gdp_chunk)                                                          \
     /* ---- collectives */                                                                        \
     X(all_reduce)           X(all_gather)                                                         \
     /* ---- image generation */                                                                   \

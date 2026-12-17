@@ -22,6 +22,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/ernie55` | `ernie55` | Baidu ERNIE-5.5-Flash-Preview, IQ8R / block-FP8 trunk, MXFP4 or IQR-V4 experts, bf16 or i8 DSA latent cache, TP3 EP, DSpark drafter |
 | `arch/gptoss` | `gptoss` | OpenAI GPT-OSS 20B (24L/32E) & 120B (36L/128E), alternating 128-window & full sink GQA 64/8 (`head_dim` 64), YaRN 131K, Harmony reasoning & tools, IQ8R trunk + IQR-V4 experts, TP 1/2/4/8 |
 | `arch/bailing_hybrid*` | `bailing_hybrid` | Ling-3.0-flash / tiny (IQ8R + 5 GGUF variants: `iq4_nl`, `q4_K_M`, `q5_K_M`, `q6_K`, `q8_0`), MLA paged prefill |
+| `arch/mistrallarge5` (port in progress) | `mistrallarge5` | Mistral NemoChonk-Nano-95B-A7B-Preview: hybrid GDP linear attention + sparse MQA attention, MoE, wide residuals; text only so far (no vision, no MTP). Tekken v15 tokenizer via `tools/tekken_to_hf.py`, `[THINK]` reasoning and `[TOOL_CALLS]` tools, `reasoning_effort` low / high / max (see below) |
 | `arch/nemotronh` | `nemotronh` | NVIDIA Nemotron-3.5-Bolt-74B-A9B hybrid Mamba/attention/MoE, IQ2_XXS/IQ8R, LiliCorr drafter |
 | `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R |
 | `arch/inkling2` | `inkling2` | Inkling 2 Mini loop backbone, relative attention (`RADIANCE_REL_COMPACT_MIN`), vision, DFlash2, `hc=1` control vector |
@@ -143,6 +144,36 @@ The checkpoint's `tokenizer.json` uses `(?:\r?\n)+(?!\r?\n)`, a two-codepoint lo
 The DFlash drafter is bundled with `--draft-model /path/to/Laguna-S-2.1-DFlash` and `--max-spec 7` (the trained block is 16, so 1 anchor + up to 15 drafts; a shorter block is valid). It is BF16 and shares the target's embedding and lm_head.
 
 TP 1/2/4/8 splits query heads, experts and the dense layer-0 FFN; the router stays replicated. A calibrated IQR recipe and IQ8R trunk linears are not declared yet and are refused at declare. The full 1M context is a large KV commitment — at `kv-cache-dtype: i8` it is about 96 GiB — so 128K–262K is the practical starting point on four cards.
+
+### Mistral NemoChonk-Nano-95B-A7B-Preview (`mistrallarge5`)
+
+The release is Mistral's consolidated format: `params.json`, `consolidated-*.safetensors` and `tekken.json`, with no `tokenizer.json` and no chat template. The model plugin is being ported (text only); the tokenizer, template and reply parsing are in place.
+
+**Tokenizer.** Convert `tekken.json` (Tekken v15, 262144 ids: 1000 specials, then BPE rank r at id r + 1000) to a HuggingFace `tokenizer.json` (plus a `tokenizer_config.json` naming `<s>` / `</s>`, read from the same directory) and pass it to `rad-convert`:
+
+```sh
+python3 tools/tekken_to_hf.py /srv/models/NemoChonk-Nano/tekken.json /srv/models/NemoChonk-Nano/hf-tok
+rad-convert ... --tokenizer /srv/models/NemoChonk-Nano/hf-tok/tokenizer.json \
+  --chat-template deploy/chat-templates/mistrallarge5.jinja
+```
+
+Tiktoken merges the lowest-ranked pair; the converter writes every two-token split of every token as a merge, ordered by the merged token's rank, with `ignore_merges`. That is the same encoder. The pre-tokenizer is `config.pattern` (right-aligned digit groups of three). It carries a dead `\p{N}{1,2}` after the digit rule, which the loader drops with the rule. Specials are added tokens: template literals become control ids, and caller text that spells them stays text, as `mistral_common` encodes it. Checking against `tools/tekken_ref.py`, an independent tiktoken-style encoder that reads `tekken.json` directly, gave identical ids and an exact decode round trip on 17 files (about 290 KB: prose, code, numbers, 10 scripts, emoji, whitespace, every named special, fuzz), with special parsing both on and off (`rad-tokcheck --hf-dir … --roundtrip`, see [`docs/TOOLS.md`](TOOLS.md)).
+
+**Template.** `deploy/chat-templates/mistrallarge5.jinja` follows `mistral_common`'s v15 renderer (`InstructTokenizerV15` and `InstructRequestNormalizerV15`); `tools/mistrallarge5_chat_check.py` checks it string for string against a restatement of those rules.
+
+- `<s>`, then each system message in place as `[SYSTEM_PROMPT]…[/SYSTEM_PROMPT]`.
+- Before the first user turn: `[AVAILABLE_TOOLS][…][/AVAILABLE_TOOLS]` (tools as `{"type","function":{"name","description","parameters"}}`, Python `json.dumps` spacing), then `[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]`.
+- `[INST]…[/INST]`. Consecutive user turns are joined by a blank line.
+- An assistant turn is `[THINK]reasoning[/THINK]`, then content, then `[TOOL_CALLS]name[ARGS]{json}` for each call, then `</s>`. Reasoning is kept in every turn of the history.
+- `[TOOL_RESULTS]…[/TOOL_RESULTS]` is written once for each result, in the order of the calls. There is no `[CALL_ID]` in v15.
+- No generation prompt: the model writes its own `[THINK]`.
+- `reasoning_effort` takes `low`, `high` or `max`. Left unset, it is `high`, which is still written. Any other word is refused. Radiance's probe finds that ladder and the default.
+- The model has no off level. `enable_thinking: false` (Radiance's spelling of a client's `none` / `minimal`) renders `low`.
+- A `json_schema` template kwarg (an object) goes into the settings ahead of `reasoning_effort`, as `mistral_common` writes a `response_format`. The server does not fill it from `response_format`; structured output goes through the grammar.
+
+**Replies.** `arch/mistrallarge5/chat.h` is the plugin's `RadChatFormat`. It declares `[THINK]`/`[/THINK]` reasoning that the model opens, and object-form calls `[TOOL_CALLS]NAME[ARGS]{…}` with no close (the object ends the call), so parallel calls run back to back. `[TOOL_CALLS]` ends an unclosed think block, and the lazy grammar triggers on it. These are the rules of vLLM's `MistralParser`. Tested in `tests/mistrallarge5_chat_test.cpp`.
+
+**Open.** Whether `low` writes an empty `[THINK][/THINK]` or no block is model behavior; both parse. Images render as one `[IMG]` placeholder (single trailing image first); the `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` expansion belongs to the vision path, which is not ported. Recommended sampling: `temperature 1.0`, `top_p 1.0`, `min_p 0.005`.
 
 ### Qwen3-VL (`qwen3vl`)
 Convert BF16 checkpoints with `data/recipes/qwen3vl-32b-w4a8.recipe` (`rad-convert <hf_dir> -o qwen3-vl-32b-w4a8.rad --recipe data/recipes/qwen3vl-32b-w4a8.recipe --max-ctx 262144`). Set `mm-max-patches: 0` in YAML for a text-only deployment; no speculative drafter is paired.

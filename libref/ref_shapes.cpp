@@ -418,6 +418,29 @@ SHAPE_FN(ssd_update) {
     return o.t(D, {M, H, P}).finish("ssd_update", operand, out);
 }
 
+/* The gated DeltaProduct (ref_gdp.cpp): drawn q/k/v/a/b, one sequence of M tokens; gdp_update's
+ * verify keeps a candidate state a token, so its state_idx row is M wide. */
+static int gdp_shape(const RadParam* p, int n_p, int operand, bool update, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), H = G("heads"), K = G("head_k"), V = G("head_v"),
+                  n = G("householder");
+    if (M < 1 || H < 1 || K < 1 || K > 128 || V < 1 || V > 128 || n < 1 || n > 4)
+        return RAD_E_UNSUPPORTED;
+    const char* mode = gs(p, n_p, "mode");
+    const int64_t history = update && mode && !std::strcmp(mode, "verify") ? M : 1;
+    Opd o;
+    o.t(D, {M, H, K}); o.t(D, {M, H, n, K}); o.t(D, {M, H, n, V});
+    o.t(D, {M, H}); o.t(D, {M, H, n});
+    o.f32({H}); o.f32({H});
+    o.f32({history + 1, H, V, K}).idx_u({1, history}, history + 1)
+     .t_idx({2}, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
+    if (update) o.idx_c({1}, 1);
+    o.idx_c({1}, 1);
+    return o.t(D, {M, H, V}).finish(update ? "gdp_update" : "gdp_chunk", operand, out);
+}
+SHAPE_FN(gdp_update) { return gdp_shape(p, n_p, operand, true, out); }
+SHAPE_FN(gdp_chunk) { return gdp_shape(p, n_p, operand, false, out); }
+
 static int64_t mhc_part_stride(int64_t hc) { return (hc * (hc + 2) + 1 + 3) / 4 * 4; }
 static bool mhc_geom(const RadParam* p, int n_p, int64_t* M, int64_t* n, int64_t* hc) {
     *M = G("M"); *n = G("n"); *hc = G("hc");
@@ -601,6 +624,21 @@ SHAPE_FN(raon_mhc_agg) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), s = GD("streams", 4);
     return Opd().t(D, { M, s * n }).f32({ M, s }).t(D, { M, n }).finish("raon_mhc_agg", operand, out);
+}
+
+/* NemoChonk's wide residual: the streams [M, streams*n], one logit per stream for each of the
+ * port's weights. */
+SHAPE_FN(wres_read) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), s = GD("streams", 3);
+    return Opd().t(D, { M, s * n }).f32({ s }).t(D, { M, n }).finish("wres_read", operand, out);
+}
+
+SHAPE_FN(wres_write) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), s = GD("streams", 3);
+    return Opd().t(D, { M, n }).t(D, { M, n }).f32({ s }).f32({ s }).t(D, { M, s * n })
+        .finish("wres_write", operand, out);
 }
 
 SHAPE_FN(raon_mhc_mix) {
@@ -887,6 +925,7 @@ SHAPE_FN(point_fourier) {
 }
 
 DEF_UNARY(relu)
+DEF_UNARY(relu2_clamped)
 
 SHAPE_FN(clamp) {
     const uint32_t D = act_dt(p, n_p);
@@ -1067,6 +1106,38 @@ SHAPE_FN(mla_attn_sparse) {
     o.t(KV, { pages, 1, bs, L + R + (KV == (uint32_t)RAD_I8 ? 4 : 0) }).idx({ M, max_sel }, pages * bs)
      .idx_c({ M }, max_sel).f32({ h }).t(DT, { M, h, L });
     return o.finish("mla_attn_sparse", operand, out);
+}
+/* NemoChonk's sparse attention (ref_sdsa.cpp). dsa_quant's rows are one head of the indexer. */
+SHAPE_FN(dsa_quant) {
+    const int64_t M = G("M"), n = G("n");
+    if (M < 1 || n < 1 || n > 4096) return RAD_E_UNSUPPORTED;
+    return Opd().bf16({ M, n }).fp8({ M, n }).f32({ M, 1 }).finish("dsa_quant", operand, out);
+}
+/* The drawn slots are unique and in range: the cache is INOUT, so two rows to one slot would make
+ * the result depend on the order of the writes. */
+SHAPE_FN(kv_store_fp8ds) {
+    const uint32_t DT = act_dt(p, n_p);
+    const int64_t M = G("M"), D = G("head_dim"), bs = G("block_size");
+    if (M < 1 || D < 128 || D % 128 || bs < 1) return RAD_E_UNSUPPORTED;
+    const int64_t pages = (M + bs - 1) / bs + 2;
+    return Opd().t(DT, { M, D }).t(DT, { M, D }).idx_u({ M }, pages * bs)
+        .u8({ pages, 1, bs, 2 * D + 8 * D / 128 }).finish("kv_store_fp8ds", operand, out);
+}
+/* A drawn U8 cache would hold arbitrary scale bits, so only the wide caches are described; the
+ * FP8 row is checked by hand (tests/ref_test.cpp, libavx/avx_check_hand.cpp). */
+SHAPE_FN(mqa_attn_sparse) {
+    const uint32_t DT = act_dt(p, n_p);
+    const char* kv_s  = gs(p, n_p, "kv_dtype");
+    if (kv_s && !std::strcmp(kv_s, "fp8_ds")) return RAD_E_UNSUPPORTED;
+    const uint32_t KV = (kv_s && *kv_s) ? dt_parse(kv_s) : DT;
+    const int64_t M = G("M"), h = G("heads"), D = G("head_dim"), bs = G("block_size");
+    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || h < 1 || D < 1 || bs < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t max_sel = std::max<int64_t>(16, bs * 2);
+    const int64_t pages = std::max<int64_t>(2, (max_sel + bs - 1) / bs + 1);
+    return Opd().t(DT, { M, h, D }).t(KV, { pages, 1, bs, 2 * D })
+        .idx({ M, max_sel }, pages * bs).idx_c({ M }, max_sel).t(DT, { M, h, D })
+        .finish("mqa_attn_sparse", operand, out);
 }
 SHAPE_FN(dsa_query) {
     const int64_t M = G("M"), n = G("n");

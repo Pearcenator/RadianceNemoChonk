@@ -130,6 +130,13 @@ rad-schemas build/radiance_home/kernels/libref.so build/radiance_home/kernels/li
 # Verify tokenizer against reference & HF IDs
 rad-tokcheck tokenizer.json corpus.txt --hf-dir hf_ids/
 
+# A Mistral Tekken release (tekken.json only): convert, then check ids and decode round trip
+# against the independent tiktoken-style reference (tools/tekken_ref.py)
+python3 tools/tekken_to_hf.py tekken.json tok/
+python3 tools/tekken_ref.py tekken.json --selftest --corpus corpus/
+rad-tokcheck tok/tokenizer.json corpus/*.txt --hf-dir corpus/special --roundtrip --no-ref
+rad-tokcheck tok/tokenizer.json corpus/*.txt --hf-dir corpus/user --user --roundtrip --no-ref
+
 # Migrate legacy CLI flags to YAML
 rad-yaml --model model.rad --tp 2 --kv-cache-dtype i8 > radiance.yaml
 

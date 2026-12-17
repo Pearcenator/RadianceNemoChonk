@@ -200,7 +200,13 @@ std::vector<Case> build_cases() {
             add("mla_attn_sparse", { HI("M", 4), HI("heads", 4), HI("latent_dim", 32),
                                      HI("rope_dim", 16), HI("block_size", 4), HF("scale", 0.125),
                                      HS("dtype", "bf16") });
+            /* NemoChonk's sparse attention: the indexer's plain FP8 rows, the FP8 K|V row. */
+            add("dsa_quant", { HI("M", 7), HI("n", 128), HS("dtype", "bf16") });
+            add("kv_store_fp8ds", { HI("M", 5), HI("head_dim", 256), HI("block_size", 4) });
         }
+        /* Its sparse MQA in both dtypes, a head width with a vector tail (259 % 16 == 3). */
+        add("mqa_attn_sparse", { HI("M", 4), HI("heads", 3), HI("head_dim", 259),
+                                 HI("block_size", 4), HF("scale", 0.0625), HS("dtype", dt) });
         for (int norm : { 0, 1 })
             add("router_sigmoid_group_topk",
                 { HI("M", 5), HI("n_expert", 512), HI("top_k", 8), HI("n_group", 8),
@@ -222,6 +228,17 @@ std::vector<Case> build_cases() {
                                 HF("lower_bound", -5), HF("scale", 0.1767766952966369),
                                 HF("l2_eps", 1e-6), HS("mode", mode), HS("dtype", dt),
                                 HI("state_fp16", 1) });
+        /* NemoChonk's gated DeltaProduct: three Householder steps a token, head_v != head_k. The
+         * chunked form at 30 tokens is 90 steps, so a 64-step chunk edge falls inside a token. */
+        for (const char* mode : { "prefill", "verify" })
+            add("gdp_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                                HI("householder", 3), HF("scale", 0.1767766952966369),
+                                HF("l2_eps", 1e-6), HS("mode", mode), HS("dtype", dt) });
+        for (int chunk : { 64, 7 })
+            add("gdp_chunk", { HI("M", 30), HI("heads", 2), HI("head_k", 32), HI("head_v", 16),
+                               HI("householder", 3), HI("chunk", chunk),
+                               HF("scale", 0.1767766952966369), HF("l2_eps", 1e-6),
+                               HS("dtype", dt) });
         /* Nemotron-H's per-rank shape at four ranks is 32 heads x 64 over 2 groups of 128. */
         for (const char* mode : { "prefill", "verify" })
             add("ssd_update", { HI("M", 3), HI("heads", 4), HI("head_dim", 16), HI("d_state", 32),
@@ -254,6 +271,16 @@ std::vector<Case> build_cases() {
                                 HF("eps", 1e-5), HF("post_factor", 2.0) });
         add("raon_mhc_agg",   { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt) });
         add("raon_mhc_mix",   { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt) });
+        /* NemoChonk's wide residual (ref_wres.cpp): three streams, a ragged row, and the model's
+         * own width. */
+        add("wres_read",  { HI("M", 5), HI("n", 645), HI("streams", 3), HS("dtype", dt) },
+            EB(5, 4 * 645, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        add("wres_write", { HI("M", 5), HI("n", 645), HI("streams", 3), HF("max_forget", 0.1),
+                            HS("dtype", dt) }, EB(5, 8 * 645, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        add("wres_read",  { HI("M", 4), HI("n", 3072), HI("streams", 3), HS("dtype", dt) },
+            EB(4, 4 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        add("wres_write", { HI("M", 4), HI("n", 3072), HI("streams", 3), HF("max_forget", 0.1),
+                            HS("dtype", dt) }, EB(4, 8 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
         /* The model's own geometry: n 2560, four streams, the packed row 10240 wide. */
         add("raon_mhc_route", { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16"),
                                 HF("eps", 1e-5), HF("post_factor", 2.0) },
@@ -785,6 +812,15 @@ std::vector<Case> build_cases() {
                                  HI("n", 72), HS("dtype", dt) });
         add("posemb_resample", { HI("S_h", 4), HI("S_w", 6), HI("T_h", 13), HI("T_w", 9),
                                  HI("n", 72), HS("dtype", dt) });
+    }
+
+    /* The tanh-clamped squared ReLU at NemoChonk's limit, both rounding forms, and a small limit
+     * that the drawn values saturate. */
+    for (const char* dt : { "f32", "bf16" }) {
+        add("relu2_clamped", { HI("M", 6), HI("n", 645), HF("limit", 16.0), HS("dtype", dt) });
+        add("relu2_clamped", { HI("M", 5), HI("n", 259), HF("limit", 16.0), HI("round", 1),
+                               HS("dtype", dt) });
+        add("relu2_clamped", { HI("M", 3), HI("n", 33), HF("limit", 0.5), HS("dtype", dt) });
     }
 
     /* SiTU at the model's caps, uncapped on one side, and at a width past the vector body. */

@@ -981,6 +981,33 @@ int ref_relu(const RadArgs* a, RadStream) {
     return row_unary(a, &a->t[0], &a->t[1], 1, [](float v) { return v > 0.0f ? v : 0.0f; });
 }
 
+/* Mistral's clamped_relu2 (NemoChonk's routed, shared and dense feed-forwards; spec moe.md §3):
+ *
+ *   t = limit * tanh(x / limit)      f32, on the (bf16) GEMM output
+ *   y = max(t, 0)^2                  rounded once to y's dtype
+ *
+ * which is the dense/shared Triton kernel (ML5/mlp.py:17-35: fp32 throughout, one rounding). With
+ * `round` 1, t is rounded to y's dtype before it is squared: the routed-expert reference
+ * (ML5/moe.py:195-199, `clamped.to(input.dtype)` then `relu().square()` in bf16), whose square of a
+ * bf16 value is exact in f32 and so rounds once more. The two differ only in rounding.
+ *
+ * x / limit, not x * (1 / limit): the Triton kernel multiplies by the reciprocal, the torch
+ * reference divides, and the model's limit (16) is a power of two, where they agree exactly. NaN
+ * propagates (max(NaN, 0) is NaN here, as tl.PropagateNan.ALL makes it there). */
+int ref_relu2_clamped(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const float limit = p_f32(a, "limit", 0.0f);
+    const bool rnd = p_int(a, "round", 0) != 0;
+    if (!std::isfinite(limit) || !(limit > 0.0f)) return RAD_E_SHAPE;
+    const uint32_t ydt = a->t[1].dtype;
+    return row_unary(a, &a->t[0], &a->t[1], 4, [limit, rnd, ydt](float v) {
+        float t = limit * std::tanh(v / limit);
+        if (rnd) t = round_dt(ydt, t);
+        if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+        return t * t;
+    });
+}
+
 /* y = min(max(x, lo), hi), the bounds being one-element weights (Gemma 4's audio tower). */
 int ref_clamp(const RadArgs* a, RadStream) {
     if (!have(a, 4)) return RAD_E_INVAL;

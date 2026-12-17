@@ -723,8 +723,17 @@ struct GateQuant {
     rad_op op_q = 0;
     /* act "relu2" (Nemotron-H's ungated experts): `gate_up` is one part, n wide, and `op` is
      * act_mul's relu over it twice, relu(x)^2 into the bf16 plane, which `op_q` quantises (rotated
-     * for a rotated weight). No fused form yet: the plane is written either way. */
+     * for a rotated weight). No fused form yet: the plane is written either way.
+     *
+     * With `limit` > 0 the ungated product is Mistral's tanh-clamped one instead (NemoChonk's
+     * routed, shared and dense feed-forwards; nemochonk-ref spec moe.md §3):
+     * `relu2_clamped`, max(limit tanh(x / limit), 0)^2, a single-operand op (`relu2_unary`). */
     bool   ungated = false;
+    bool   relu2_unary = false;
+    /* Set before declare, with "relu2" and a limit: round the clamp to the plane's dtype before
+     * squaring (`relu2_clamped`'s `round`), the routed-expert reference (ML5/moe.py:195-199).
+     * Off: f32 throughout and one rounding, the dense/shared-expert kernel (ML5/mlp.py:17-35). */
+    bool   relu2_round = false;
 
     /* Set before declare: the product in bf16 alone, as for bf16 linears, for a consumer that
      * quantises its input itself (an int8 linear's op_q). */
@@ -812,28 +821,34 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         return op_q ? RAD_OK : RAD_E_INVAL;
     }
     if (ungated) {
-        if (!gate_up || !a.x || n <= 0 || clipped || (!bf16 && (!a.cq() || !a.cs())) ||
-            (rot && a.q8_fed))
+        /* A clamp is the tanh-clamped form; `step` and `alpha` are SwiGLU's and mean nothing here. */
+        if (!gate_up || !a.x || n <= 0 || step || alpha != 0.0 ||
+            (!bf16 && (!a.cq() || !a.cs())) || (rot && a.q8_fed))
             return RAD_E_INVAL;
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
         want_x = true;
-        op = rw(b, RAD_OP(b, "act_mul",
-                   RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("act", "relu"),
-                              RAD_STR("dtype", g.dtype)),
-                   RAD_NOWEIGHTS),
-               { gate_up }, { a.x });
+        relu2_unary = clipped;
+        const RadParam pc[5] = { RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                 RAD_F64("limit", limit), RAD_STR("dtype", g.dtype),
+                                 RAD_INT("round", 1) };
+        op = clipped
+            ? rw(b, rad_decl_op(b, "relu2_clamped", pc, relu2_round ? 5 : 4, RAD_NOWEIGHTS),
+                 { gate_up }, { a.x })
+            : rw(b, RAD_OP(b, "act_mul",
+                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("act", "relu"),
+                                RAD_STR("dtype", g.dtype)),
+                     RAD_NOWEIGHTS),
+                 { gate_up }, { a.x });
         if (!op) return RAD_E_INVAL;
         if (bf16) return RAD_OK;
         /* Fed rotated int8 (ActQ::q8_rot: a rotated down projection under an int8 routed
-         * arm), had_quant_act_i8g at the pair's group. */
+         * arm), had_quant_act_i8g at the pair's group. E4M3 under E8M0 scales (ActQ::ue8m0, an
+         * MXFP4 expert's per-32 activation) takes quant_act_fp8's ue8m0 form. */
         const char* qn = rot ? "had_quant_act_fp8"
                        : a.q8_fed ? (a.q8_rot ? "had_quant_act_i8g" : "quant_act_i8g")
                                   : "quant_act_fp8";
-        op_q = rw(b, RAD_OP(b, qn,
-                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
-                                RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype)),
-                     RAD_NOWEIGHTS),
-                 { a.x }, { a.cq(), a.cs() });
+        op_q = decl_quant_act_ex(b, qn, rows, n, a.cg(), g.dtype,
+                                 a.ue8m0 && !rot && !a.q8_fed, a.x, a.cq(), a.cs());
         return op_q ? RAD_OK : RAD_E_INVAL;
     }
     if (clipped) {
@@ -966,12 +981,15 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
                                int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     if (ungated) {
-        RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n), brow_slice(gate_up, r0, rows, n),
-                    brow_slice(a.x, r0, rows, n));
+        if (relu2_unary)
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n), brow_slice(a.x, r0, rows, n));
+        else
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n),
+                        brow_slice(gate_up, r0, rows, n), brow_slice(a.x, r0, rows, n));
         if (op_q)
             RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, n),
                         brow_slice(a.cq(), r0, rows, n),
-                        brow_slice(a.cs(), r0, rows, n / RAD_SCALE_GROUP));
+                        brow_slice(a.cs(), r0, rows, n / a.cg()));
         return;
     }
     if (clamped_fused) {
