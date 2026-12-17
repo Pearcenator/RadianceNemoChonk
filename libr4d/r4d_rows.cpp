@@ -4535,10 +4535,10 @@ ROW_DEV_NOTUNE("gdp_update_k128_bf16", "gdp_update", "gdn",
     R4D_PRIO_ONLY, cGdpUpdate, r4d_rad_gdp_update),
 
 ROW_DEV_NOTUNE("gdp_chunk_k128_c64_bf16", "gdp_chunk", "gdn",
-    "gated DeltaProduct prefill in the chunked WY form: Gram and state products on WMMA, forward substitution and output sums in f32",
+    "gated DeltaProduct prefill in the chunked WY form: a parallel preamble (Gram on WMMA, (I + A)^-1 and the block's output and state weights in f32, into scratch), then the sequential scan (state products on WMMA, the weights applied in f32); without scratch, one fused kernel",
     "head_k 128, head_v a multiple of 32 up to 128, householder 2..4, blocks of 64 steps (any `chunk` is served), varlen",
-    "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state; the state's WMMA products as bf16 hi + lo pairs",
-    R4D_PRIO_ONLY, cGdpChunk, r4d_rad_gdp_chunk),
+    "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state; the state's WMMA products as bf16 hi + lo pairs, the split form's weights too (three products a k step); scratch about 1 KB a (token, head) at householder 3, 52 MB at 24 heads and 2048 tokens",
+    R4D_PRIO_ONLY, cGdpChunk, r4d_rad_gdp_chunk, r4d_rad_gdp_chunk_scratch),
 
 ROW_DEV_NOTUNE("gdn_kkt_solve_k128_c64_bf16", "gdn_kkt_solve", "gdn",
     "gdn chunk preamble: A = (I + strict_lower(diag(beta) K K^T e^dg))^-1, gram never in HBM",

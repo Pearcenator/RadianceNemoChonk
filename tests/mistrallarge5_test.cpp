@@ -12,6 +12,7 @@
 #include "arch_fakes.h"
 #include "plugin_loader.h"
 
+#include <algorithm>
 #include <set>
 
 /* ==================================================================== the plugin under test */
@@ -293,12 +294,15 @@ TEST(mistrallarge5_maps_mistral_checkpoint_names) {
  * 256-column groups, and a step is lint-clean. */
 TEST(mistrallarge5_serves_an_iq8r_trunk) {
     Chonk f;
+    for (int spec : { 0, 3 })   /* 3: with the MTP head, its linears bf16 */
     for (int world : { 1, 2 })
         for (int rank = 0; rank < world; ++rank) {
             RadBuilder b;
             iq8r_encs(b);
-            const RadBuildCtx ctx = build_ctx(rank, world);
+            RadBuildCtx ctx = build_ctx(rank, world);
+            ctx.max_spec = spec;
             REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            CHECK_EQ(mistrallarge5::models[rank]->have_mtp, spec > 0);
             CHECK(mistrallarge5::models[rank]->trunk_i8);
             CHECK(!mistrallarge5::models[rank]->g.w_bf16);
             int q = 0;
@@ -309,6 +313,16 @@ TEST(mistrallarge5_serves_an_iq8r_trunk) {
             auto trunk = kit(b, { 1, 1 }, { 8 });
             auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, world);
             CHECK_PASSES(b, v);
+            if (spec) {
+                /* The trunk as a 4-row prefill chunk a sequence: a verify window is refused
+                 * (mistrallarge5_refuses_a_speculative_verify). */
+                auto ver = kit(b, {}, std::vector<int>(2, 4), 40);
+                auto his = history_pass(b, *ver);
+                auto r2 = round_pass(b, 2, 2);
+                auto w = run_passes(b, mistrallarge5::step, { ver.get(), his.get(), r2.get() },
+                                    rank, world);
+                CHECK_PASSES(b, w);
+            }
         }
 }
 
@@ -320,13 +334,16 @@ TEST(mistrallarge5_declares_on_librefs_vocabulary) {
     CHECK(vocab.count("wres_read") == 1);
     CHECK(vocab.count("wres_write") == 1);
     Chonk f;
-    RadBuilder b;
-    native_encs(b);
-    b.vocab = &vocab;
-    const RadBuildCtx ctx = build_ctx(0, 1);
-    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
-    for (const auto& op : b.asked_undeclared) fprintf(stderr, "    asks for '%s'\n", op.c_str());
-    CHECK(b.asked_undeclared.empty());
+    for (int spec : { 0, 3 }) {
+        RadBuilder b;
+        native_encs(b);
+        b.vocab = &vocab;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = spec;   /* 3: the MTP head too */
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        for (const auto& op : b.asked_undeclared) fprintf(stderr, "    asks for '%s'\n", op.c_str());
+        CHECK(b.asked_undeclared.empty());
+    }
 }
 
 /* The engine's arena levels declare again at a smaller max_tok and must get the same graph. */
@@ -417,13 +434,30 @@ TEST(mistrallarge5_refuses_unsupported_variants) {
                  (int)RAD_E_UNSUPPORTED);
     }
     {
+        /* Speculation with a checkpoint that carries no MTP head. */
         Chonk f;
+        f.kv.set("mtp.n_layers", "0");
         RadBuilder b;
         native_encs(b);
         RadBuildCtx ctx = build_ctx(0, 1);
         ctx.max_spec = 3;
         CHECK_EQ(stderr_of_rc([&] { return mistrallarge5::declare(&b, f.meta(), &ctx); }),
                  (int)RAD_E_UNSUPPORTED);
+    }
+    /* An MTP head other than the release's is refused by name. */
+    for (const auto& e : std::initializer_list<std::pair<const char*, const char*>>{
+             { "mtp.n_layers", "2" }, { "mtp.norm_strategy", "eagle" }, { "mtp.is_moe", "0" },
+             { "mtp.shortcut_moe", "0" }, { "mtp.nope", "rope" }, { "mtp.dsa.topk", "1024" },
+             { "mtp.dsa.sharing", "full" }, { "mtp.dspark.n_layers", "1" } }) {
+        Chonk f;
+        f.kv.set(e.first, e.second);
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 3;
+        const int rc = stderr_of_rc([&] { return mistrallarge5::declare(&b, f.meta(), &ctx); });
+        if (rc != RAD_E_UNSUPPORTED) fprintf(stderr, "    %s=%s: %d\n", e.first, e.second, rc);
+        CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
     }
     {
         Chonk f;
@@ -439,7 +473,161 @@ TEST(mistrallarge5_probe_opts_into_shape_probes) {
     RadArchProbe pr{};
     REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pr), RAD_OK);
     CHECK_EQ(pr.shape_probe_ok, 1);
+    /* The metadata states the head, but speculation is not served (rad_block_gdp.h): no depth,
+     * so num-speculative-tokens `auto` resolves to 0. */
     CHECK_EQ(pr.draft_depth, 0);
+    CHECK_EQ(pr.draft_depth_fixed, 0);
+}
+
+/* The MTP head at one, two and four ranks: a serial drafter of depth 3 around one more SDSA and
+ * shortcut MoE at layer 9 (the cut's n_sub), its tensors under mtp_* and mtp_layers.0, its names
+ * under the `mtp` scope; a trunk step of three sequences of 4 rows (a prefill chunk: the verify
+ * form is refused), the history pass over it and rounds 2 and 3 are lint-clean. */
+TEST(mistrallarge5_declares_and_steps_the_mtp_head) {
+    Chonk f;
+    for (int world : { 1, 2, 4 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            native_encs(b);
+            RadBuildCtx ctx = build_ctx(rank, world);
+            ctx.max_spec = 3;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const auto& m = *mistrallarge5::models[rank];
+            CHECK(m.have_mtp);
+            CHECK_EQ(b.drafter.kind, (int)RAD_DRAFT_SERIAL);
+            CHECK_EQ(b.drafter.depth, 3);
+            CHECK_EQ(b.drafter_name, std::string("mtp"));
+            /* The trunk's 1 SDSA layer and the head's, the trunk's 2 MoEs and the head's. */
+            CHECK_EQ(count_ops(b, "mqa_attn_sparse"), 2);
+            CHECK_EQ(count_ops(b, "dsa_index_store"), 2);
+            CHECK_EQ(count_ops(b, "logits_gemm"), 2);
+            CHECK_EQ(count_ops(b, "wres_read"), 12);   /* the head reads no wide residual */
+            const std::set<std::string> src = sources(b);
+            for (const char* n : {
+                     "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_linear.weight", "mtp_norm.weight",
+                     "mtp_layers.0.attention_norm.weight", "mtp_layers.0.ffn_norm.weight",
+                     "mtp_layers.0.shortcut_moe_pre_norm.weight",
+                     "mtp_layers.0.attention.wq.weight", "mtp_layers.0.attention.wo.weight",
+                     "mtp_layers.0.attention.indexer.wq_b.weight",
+                     "mtp_layers.0.attention.indexer.k_norm.bias", "mtp_layers.0.gate.weight",
+                     "mtp_layers.0.router_biases", "mtp_layers.0.routed_expert_down_proj.weight",
+                     "mtp_layers.0.routed_expert_norm.weight",
+                     "mtp_layers.0.routed_expert_up_proj.weight",
+                     "mtp_layers.0.shared_experts.w1.weight",
+                     "mtp_layers.0.shared_experts.w2.weight" }) {
+                if (!src.count(n)) fprintf(stderr, "    no map reads '%s'\n", n);
+                CHECK(src.count(n) == 1);
+            }
+            CHECK(any_source_under(b, "mtp_layers.0.experts."));
+            /* No mtp_* embedding or head: the trunk's are shared. */
+            for (const std::string& q : src) {
+                CHECK(q.find("qscale_weight") == std::string::npos);
+                CHECK(q.rfind("mtp_tok", 0) != 0 && q.rfind("mtp_output", 0) != 0);
+            }
+            CHECK(buf_named(b, "mtp.hidden") != 0);
+
+            auto ver = kit(b, {}, std::vector<int>(3, 4), 40);
+            auto his = history_pass(b, *ver);
+            auto r2 = round_pass(b, 3, 2);
+            auto r3 = round_pass(b, 3, 3);
+            auto v = run_passes(b, mistrallarge5::step, { ver.get(), his.get(), r2.get(), r3.get() },
+                                rank, world);
+            CHECK_PASSES(b, v);
+            REQUIRE(v.size() == 4);
+            /* The first pass is the trunk; the history pass runs the head's attention over all
+             * twelve rows and its MoE and head over the three proposal rows; a round, one a
+             * sequence. */
+            CHECK_EQ(count_issued(issued_ops(b, *v[0]), "logits_gemm"), 1);
+            for (size_t p = 1; p < 4; ++p) {
+                const auto is = issued_ops(b, *v[p]);
+                CHECK_EQ(count_issued(is, "wres_read"), 0);
+                CHECK_EQ(count_issued(is, "mqa_attn_sparse"), 1);
+                CHECK_EQ(count_issued(is, "logits_gemm"), 1);
+                CHECK_EQ(count_issued(is, "gather_rows"), p == 1 ? 3 : 0);
+            }
+        }
+}
+
+/* The head's part of the graph is the same at a sizing declare's smaller max_tok: the ops it
+ * adds, by kind and parameter (ranges aside), at 4096 and at 256 rows. */
+TEST(mistrallarge5_mtp_head_is_the_same_at_sizing_declares) {
+    Chonk f;
+    auto head_ops = [&](int64_t max_tok, int probe) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        for (int spec : { 0, 3 }) {
+            RadBuildCtx c = build_ctx(0, 1);
+            c.max_tok = max_tok;
+            c.max_seqs = 16;
+            c.max_spec = spec;
+            c.shape_probe = probe;
+            RadBuilder b;
+            native_encs(b);
+            CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &c), RAD_OK);
+            if (!spec) { out.assign(b.ops.size(), ""); continue; }
+            std::vector<std::string> all;
+            for (const RecOp& o : b.ops) {
+                std::string k = o.op;
+                for (const RecParam& p : o.p)
+                    if (p.kind != RAD_P_RANGE) k += "|" + p.key + "=" + std::to_string(p.ival) + p.sval;
+                all.push_back(k);
+            }
+            /* The head is declared last: its ops are the tail past the trunk's. */
+            const size_t trunk = out.size();
+            out.assign(all.begin() + (std::ptrdiff_t)std::min(trunk, all.size()), all.end());
+        }
+        return out;
+    };
+    const auto full = head_ops(4096, 0), small = head_ops(256, 1);
+    CHECK(!full.empty());
+    /* Sdsa declares its sliced-scoring cu ops (an i32 fill and two adds) whenever max_seqs > 1,
+     * whatever max_tok is, so the head's op list is identical at both sizes. */
+    CHECK_EQ(full.size(), small.size());
+    CHECK(full == small);
+}
+
+/* A container converted without the head (--max-spec 0, or before it was declared), served with
+ * num-speculative-tokens > 0: refused by name. Here no encoding answers for mtp_linear. */
+TEST(mistrallarge5_refuses_speculation_without_the_head_the_container_lacks) {
+    Chonk f;
+    RadBuilder b;
+    const RadEncoding exps = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    b.encs = { { "ffn_gate_up_exps", exps }, { "ffn_down_exps", exps },
+               { "ffn_down", rad_enc_plain(RAD_BF16) } };
+    RadBuildCtx ctx = build_ctx(0, 1);
+    ctx.max_spec = 3;
+    CHECK_EQ(stderr_of_rc([&] { return mistrallarge5::declare(&b, f.meta(), &ctx); }),
+             (int)RAD_E_UNSUPPORTED);
+}
+
+/* --spec-ngram: only ever a serve, and the GDP verify cannot roll back yet: refused. */
+TEST(mistrallarge5_refuses_prompt_lookup) {
+    Chonk f;
+    RadBuilder b;
+    native_encs(b);
+    RadBuildCtx ctx = build_ctx(0, 1);
+    ctx.max_spec = 3;
+    ctx.draft_head_off = 1;
+    CHECK_EQ(stderr_of_rc([&] { return mistrallarge5::declare(&b, f.meta(), &ctx); }),
+             (int)RAD_E_UNSUPPORTED);
+}
+
+/* A declare at max_spec > 0 succeeds (rad-convert writes the head there), and the first verify
+ * window -- a decode sequence of 1 + drafts rows -- is refused at the GDP layer, while a decode
+ * step of one row a sequence still runs. */
+TEST(mistrallarge5_refuses_a_speculative_verify) {
+    Chonk f;
+    RadBuilder b;
+    native_encs(b);
+    RadBuildCtx ctx = build_ctx(0, 1);
+    ctx.max_spec = 3;
+    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    auto ver = kit(b, std::vector<int>(3, 4), {});
+    auto v = run_passes(b, mistrallarge5::step, { ver.get() }, 0, 1);
+    REQUIRE(v.size() == 1);
+    CHECK(v[0]->step_fail.find("speculative verify is not served") != std::string::npos);
+    auto one = kit(b, std::vector<int>(3, 1), {});
+    auto w = run_passes(b, mistrallarge5::step, { one.get() }, 0, 1);
+    CHECK_PASSES(b, w);
 }
 
 RAD_TEST_MAIN()

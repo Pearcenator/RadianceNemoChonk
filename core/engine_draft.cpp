@@ -814,6 +814,12 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
                          "a pass", n_pass, a_batch / (double)n_pass, a_samp / (double)n_pass,
                          a_rel / (double)n_pass, a_iss / (double)n_pass);
         }
+        /* Probe after each pass, as block_pass does: the step loop's dump sees only the last. */
+        {
+            static const char* const kPassName[] = { "draft-h", "draft-1", "draft-2", "draft-3",
+                                                     "draft-4", "draft-5", "draft-6", "draft-7" };
+            dump_buffers(ranks_[0]->ctx, step, kPassName[rd > 0 && rd < 8 ? rd : 0]);
+        }
         if (rd > 0) serial_done_ = rd;
         else if (drafted > 0) serial_done_ = 1;
         /* This round's states to the host, when a later round's decision reads them. */

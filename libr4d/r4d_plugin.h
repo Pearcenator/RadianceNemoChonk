@@ -517,6 +517,7 @@ int r4d_rad_gdn_recurrent_update(const RadArgs*, RadStream);
 /* NemoChonk's gated DeltaProduct (r4d_gdp.hip): the recurrent and chunked forms. */
 int r4d_rad_gdp_update        (const RadArgs*, RadStream);
 int r4d_rad_gdp_chunk         (const RadArgs*, RadStream);
+int64_t r4d_rad_gdp_chunk_scratch(const RadArgs*);
 /* gdn_conv_update folded into the recurrent update's prologue for the decode shape; q/k/v are
  * never written (r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip). */
 int r4d_rad_gdn_conv_recurrent_update(const RadArgs*, RadStream);

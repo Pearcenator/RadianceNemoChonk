@@ -451,6 +451,16 @@ int meta_from_params_json(const std::string& dir, MetaOwn* out) {
     m.rope_theta  = (float)gf("rope_theta", 10000.0);
     m.rope_scale  = 1.0f;
 
+    /* A Pixtral tower (`vision_encoder`): the core finds a checkpoint's tower by
+     * `vision_config.patch_size` / `vision_config.image_size` (rad-convert declares the encoder,
+     * the engine sizes its pass), so the two are mirrored under that spelling. The plugin and the
+     * processor read the block itself (arch/mistrallarge5/rad_block_vision.h,
+     * mm::VisionConfig::from_meta). */
+    if (gi("vision_encoder.hidden_size", 0) > 0) {
+        if (const char* v = out->get("vision_encoder.patch_size")) out->set("vision_config.patch_size", v);
+        if (const char* v = out->get("vision_encoder.image_size")) out->set("vision_config.image_size", v);
+    }
+
     out->quant = quant_descriptor(*out);
     out->finish();
     return RAD_OK;

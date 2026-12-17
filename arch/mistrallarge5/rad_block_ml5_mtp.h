@@ -1,0 +1,265 @@
+/* rad_block_ml5_mtp.h -- NemoChonk-Nano's MTP draft head (`mtp_*`, `mtp_layers.0.*`) as a serial
+ * drafter (RAD_DRAFT_SERIAL), around the one SDSA + shortcut-MoE layer the plugin declares with
+ * its own blocks (Sdsa, NemoChonkMoe) at layer index n_sub (72).
+ *
+ * The math is nemochonk-ref/spec/mtp_vision_io.md §1 (ML5's MistralLarge5MTP, vllm-fork
+ * vllm/models/mistral/mistral_large5/nvidia/mtp.py):
+ *
+ *   h   = gather(the trunk's final hidden, norm(wide readout)), at the rows this pass continues
+ *         from (§1.4); on rounds 2..depth, the head's own `y` from the round before
+ *   e   = embed(the token one position on; the batch builder already shifted token_ids)
+ *   x0  = mtp_linear @ concat( RMSNorm(e; mtp_norm_e), RMSNorm(h; mtp_norm_h) )   embedding first
+ *   a   = SDSA(RMSNorm(x0; attention_norm))                       NoPE, its own core + index KV
+ *   r1  = x0 + a
+ *   U   = routed(RMSNorm(x0; shortcut_moe_pre_norm)) + shared(RMSNorm(r1; ffn_norm))
+ *   y   = RMSNorm(U + r1; mtp_norm)          logits = y @ output.weight^T (the trunk's head)
+ *
+ * One residual stream, no wide residual, no shortcut reader: the shortcut is the PRE-attention
+ * residual x0 itself (§1.3). `y` is both the logits input and the next round's `h` (§1.3, §1.5).
+ * The embedding and the head are the trunk's (no mtp_* embedding or output tensor exists).
+ *
+ * Passes (RadBatch::draft_pass): a history pass (< 0) runs over every row the trunk step had:
+ * every row writes the draft layer's core and index caches, and the shortcut MoE, the final norm
+ * and the head run on the proposal rows only (draft_out_ids), gathered to the front of x0 and r1
+ * after the attention. A round (> 1) is one row a sequence and runs everything.
+ *
+ * Declared in three parts around the plugin's Sdsa and NemoChonkMoe, in issue order: `inputs`
+ * (gather, embedding, the two input norms, mtp_linear, attention_norm), then the plugin's Sdsa,
+ * `join` (the residual add, the proposal-row selection, ffn_norm and shortcut_moe_pre_norm), the
+ * plugin's NemoChonkMoe (combine on: routed + shared into its `out`), then `head`.
+ *
+ * Rounding (recorded for a parity hunt): every rmsnorm rounds once after the gain where the
+ * reference rounds the normalised value before it (the trunk's choice too); the fused add+norm's
+ * f32 sums (r1, U + r1) are rounded to bf16 before the norm reads them; mtp_linear is a plain bf16
+ * GEMM with f32 accumulation (the reference serves an MXFP8 re-quantisation, `qscale_weight`,
+ * as it does for the trunk). */
+#ifndef RAD_BLOCK_ML5_MTP_H
+#define RAD_BLOCK_ML5_MTP_H
+
+#include <arch/rad_linear.h>
+
+#include <cstdio>
+#include <string>
+
+namespace rad {
+namespace arch {
+
+struct Ml5Mtp {
+    /* The trunk's: its final hidden states and logits, its embedding and head, and the scratch
+     * the layer's blocks read and write (the normed activation, the shortcut's, and the branch
+     * output both blocks write). */
+    struct Wire {
+        rad_buf    final_hidden = 0, logits = 0, branch = 0;
+        rad_weight token = 0, head = 0;
+        ActQ       act{}, route{};
+        bool       images = false;   /* the trunk declares the vision tower: image rows merge here too */
+    };
+    static constexpr int kDepth = 3;   /* params.json mtp.depth; --num-speculative-tokens auto */
+    static constexpr const char* kPre = "mtp_layers.0";
+
+    Names   nm{ "mtp" };
+    Geom    g{};
+    Wire    w{};
+    int     layer = 72;
+    int64_t E = 3072;
+    rad_buf hidden = 0, embedding = 0, concat = 0, x0 = 0, r1 = 0, tmp = 0, out = 0;
+    rad_weight en = 0, hn = 0, eh = 0, an = 0, fn = 0, sn = 0, norm = 0;
+    rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0;
+    rad_op op_resid = 0, op_sel_x = 0, op_back_x = 0, op_sel_r = 0, op_back_r = 0;
+    rad_op op_final = 0, op_norm = 0, op_copy = 0, op_head = 0;
+    NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
+    mistrallarge5::ImageRows images{}; /* rad_block_vision.h (included first): the image rows (0: none) */
+
+    /* The scope the head's declared names take: "mtp", under the model's own scope if any. */
+    void scope(const char* model_scope) {
+        std::string s = model_scope && *model_scope ? std::string(model_scope) + ".mtp" : "mtp";
+        nm = Names(s.c_str());
+    }
+
+    /* mtp_linear's name map, once: the plugin asks its encoding before declaring anything else
+     * of the head (a container without the head answers none). */
+    bool eh_mapped = false;
+    int map_eh(RadBuilder* b) {
+        if (eh_mapped) return RAD_OK;
+        RAD_ARCH_TRY(map_copy(b, nm.f("eh_proj.weight"), nm.ckpt("mtp_linear.weight")));
+        eh_mapped = true;
+        return RAD_OK;
+    }
+
+    /* The buffers, the weights, and the ops up to the attention's input (`w.act`). */
+    int declare_inputs(RadBuilder* b, const Geom& geom, const Wire& wire, int l) {
+        g = geom;
+        w = wire;
+        layer = l;
+        E = g.n_embd;
+        if (!b || !w.final_hidden || !w.logits || !w.branch || !w.token || !w.head || !w.act.x ||
+            !w.route.x || g.max_spec < 1)
+            return RAD_E_INVAL;
+        const int64_t T = g.max_tok;
+        hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { T, E }, RAD_BUF_PERSIST);
+        embedding = decl_b(b, nm.f("embedding"), RAD_BF16, { T, E });
+        concat = decl_b(b, nm.f("concat"), RAD_BF16, { T, 2 * E });
+        x0 = decl_b(b, nm.f("x0"), RAD_BF16, { T, E });
+        r1 = decl_b(b, nm.f("r1"), RAD_BF16, { T, E });
+        tmp = decl_b(b, nm.f("rows"), RAD_BF16, { T, E });
+        out = decl_b(b, nm.f("final"), RAD_BF16, { T, E });
+        if (!hidden || !embedding || !concat || !x0 || !r1 || !tmp || !out) return RAD_E_INVAL;
+        const auto grp = grp_layer(layer);
+        auto gain = [&](const char* n, const char* src) {
+            const char* name = nm.f("%s", n);
+            if (map_copy(b, name, src) < 0) return (rad_weight)0;
+            return decl_w(b, name, RAD_F32, { E }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
+        };
+        en = gain("enorm.weight", "mtp_norm_e.weight");
+        hn = gain("hnorm.weight", "mtp_norm_h.weight");
+        norm = gain("output_norm.weight", "mtp_norm.weight");
+        char bare[64];
+        std::snprintf(bare, sizeof bare, "blk.%d.attn_norm.weight", layer);
+        an = gain(bare, nm.ckpt("%s.attention_norm.weight", kPre));
+        std::snprintf(bare, sizeof bare, "blk.%d.ffn_norm.weight", layer);
+        fn = gain(bare, nm.ckpt("%s.ffn_norm.weight", kPre));
+        std::snprintf(bare, sizeof bare, "blk.%d.route_norm.weight", layer);
+        sn = gain(bare, nm.ckpt("%s.shortcut_moe_pre_norm.weight", kPre));
+        RAD_ARCH_TRY(map_eh(b));
+        eh = decl_w(b, nm.f("eh_proj.weight"), RAD_BF16, { E, 2 * E }, RAD_ACCESS_PER_TOKEN,
+                    RAD_SHARD_NONE, grp);
+        if (!en || !hn || !norm || !an || !fn || !sn || !eh) return RAD_E_INVAL;
+
+        op_prev = rw(b, RAD_OP(b, "gather_rows",
+                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                          RAD_STR("dtype", "bf16")),
+                               RAD_NOWEIGHTS),
+                     { w.final_hidden }, { hidden });
+        op_embed = rw(b, RAD_OP(b, "embed_lookup",
+                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", E),
+                                           RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
+                                           RAD_INT("vocab_offset", g.vocab_off)),
+                                RAD_WEIGHTS(w.token)),
+                      {}, { embedding });
+        if (w.images) RAD_ARCH_TRY(images.declare(b, T, E, embedding));
+        if (g.world > 1) {
+            /* Vocab-split lookup: each token's row comes from one rank, so the sum is exact. */
+            op_embed_ar = rw(b, RAD_OP(b, "all_reduce",
+                                       RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                  RAD_RANGE("numel", E, T * E),
+                                                  RAD_STR("dtype", g.dtype), RAD_INT("exact", 1),
+                                                  RAD_INT("min_bytes", g.wire_min_bytes)),
+                                       RAD_NOWEIGHTS),
+                             { embedding }, { embedding });
+            if (!op_embed_ar) return RAD_E_INVAL;
+        }
+        op_en = rmsnorm(b, en, embedding, concat);
+        op_hn = rmsnorm(b, hn, hidden, concat);
+        op_eh = rw(b, RAD_OP(b, "gemm_nt",
+                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", E), RAD_INT("K", 2 * E),
+                                        RAD_STR("dtype", "bf16")),
+                             RAD_WEIGHTS(eh)),
+                   { concat }, { x0 });
+        if (!op_prev || !op_embed || !op_en || !op_hn || !op_eh) return RAD_E_INVAL;
+        return attn_nq.declare(b, g, an, x0, w.act, E);
+    }
+
+    /* Between the attention (which wrote `w.branch`) and the MoE: r1 = x0 + attention; on a
+     * history pass the proposal rows of x0 and r1 gathered to the front; the two MoE inputs. */
+    int declare_join(RadBuilder* b) {
+        const int64_t T = g.max_tok;
+        op_resid = add(b, T, x0, w.branch, r1);
+        op_sel_x = select(b, x0);
+        op_back_x = cast_op(b, T, E, "bf16", "bf16", tmp, x0);
+        op_sel_r = select(b, r1);
+        op_back_r = cast_op(b, T, E, "bf16", "bf16", tmp, r1);
+        if (!op_resid || !op_sel_x || !op_back_x || !op_sel_r || !op_back_r) return RAD_E_INVAL;
+        RAD_ARCH_TRY(ffn_nq.declare(b, g, fn, r1, w.act, E));
+        return route_nq.declare(b, g, sn, x0, w.route, E);
+    }
+
+    /* After the MoE (which wrote routed + shared into `w.branch`): the final add and norm, the
+     * output kept as the next round's hidden, the logits, and the drafter's declaration. */
+    int declare_head(RadBuilder* b) {
+        const int64_t T = g.max_tok;
+        op_final = add(b, T, w.branch, r1, tmp);
+        op_norm = rmsnorm(b, norm, tmp, out);
+        op_copy = cast_op(b, T, E, "bf16", "bf16", out, hidden);
+        op_head = rw(b, RAD_OP(b, "logits_gemm",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                          RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", E),
+                                          RAD_STR("dtype", "bf16")),
+                               RAD_WEIGHTS(w.head)),
+                     { hidden }, { w.logits });
+        if (!op_final || !op_norm || !op_copy || !op_head) return RAD_E_INVAL;
+        RadDrafterDecl dd{};
+        dd.name = "mtp";
+        dd.kind = RAD_DRAFT_SERIAL;
+        dd.depth = (int)g.max_spec;
+        dd.mask_token = -1;
+        return rad_declare_drafter(b, &dd);
+    }
+
+    /* The rows a pass runs its MoE and head on: the proposal rows of a history pass, every row of
+     * a draft round. */
+    static int64_t head_rows(const RadBatch* batch) {
+        return batch->draft_pass < 0 ? batch->n_draft_out : batch->n_tok;
+    }
+
+    void step_inputs(RadCtx* c, const RadBatch* batch) const {
+        const int64_t T = batch->n_tok;
+        if (batch->draft_pass < 0 && batch->n_out > 0)
+            RAD_ISSUE_N(c, op_prev, batch->n_out, RAD_B(w.final_hidden),
+                        praw(batch->out_ids, RAD_I32, batch->n_out), brows(hidden, batch->n_out));
+        RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w.token),
+                    brows(embedding, T));
+        images.step(c, batch, T, E);
+        if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * E, brows(embedding, T), RAD_NONE);
+        RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat, 0, E, T));
+        RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat, E, E, T));
+        RAD_ISSUE_N(c, op_eh, T, brows(concat, T), RAD_W(eh), brows(x0, T));
+        attn_nq.step(c, T, an, x0, w.act);
+    }
+    void step_join(RadCtx* c, const RadBatch* batch) const {
+        const int64_t T = batch->n_tok, L = head_rows(batch);
+        RAD_ISSUE_N(c, op_resid, T, brows(x0, T), brows(w.branch, T), brows(r1, T));
+        if (batch->draft_pass < 0) {
+            const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
+            RAD_ISSUE_N(c, op_sel_x, L, RAD_B(x0), ids, brows(tmp, L));
+            RAD_ISSUE_N(c, op_back_x, L, brows(tmp, L), brows(x0, L));
+            RAD_ISSUE_N(c, op_sel_r, L, RAD_B(r1), ids, brows(tmp, L));
+            RAD_ISSUE_N(c, op_back_r, L, brows(tmp, L), brows(r1, L));
+        }
+        ffn_nq.step(c, L, fn, r1, w.act);
+        route_nq.step(c, L, sn, x0, w.route);
+    }
+    void step_head(RadCtx* c, const RadBatch* batch) const {
+        const int64_t L = head_rows(batch);
+        RAD_ISSUE_N(c, op_final, L, brows(w.branch, L), brows(r1, L), brows(tmp, L));
+        RAD_ISSUE_N(c, op_norm, L, brows(tmp, L), RAD_W(norm), brows(out, L));
+        RAD_ISSUE_N(c, op_copy, L, brows(out, L), brows(hidden, L));
+        RAD_ISSUE_N(c, op_head, L, brows(hidden, L), RAD_W(w.head), brows(w.logits, L));
+    }
+
+private:
+    rad_op rmsnorm(RadBuilder* b, rad_weight gain, rad_buf in, rad_buf o) const {
+        return rw(b, RAD_OP(b, "rmsnorm",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", E),
+                                       RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
+                            RAD_WEIGHTS(gain)),
+                  { in }, { o });
+    }
+    rad_op add(RadBuilder* b, int64_t rows, rad_buf a, rad_buf c, rad_buf o) const {
+        return rw(b, RAD_OP(b, "add",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", E),
+                                       RAD_STR("dtype", "bf16")),
+                            RAD_NOWEIGHTS),
+                  { a, c }, { o });
+    }
+    rad_op select(RadBuilder* b, rad_buf src) const {
+        return rw(b, RAD_OP(b, "gather_rows",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", E),
+                                       RAD_STR("dtype", "bf16")),
+                            RAD_NOWEIGHTS),
+                  { src }, { tmp });
+    }
+};
+
+}  // namespace arch
+}  // namespace rad
+#endif

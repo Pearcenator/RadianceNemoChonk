@@ -36,8 +36,16 @@
  * embedding, the head, and the checkpoint name map for all of them. The blocks are the GDP mixer
  * (rad_block_gdp.h, GdpQ), the sparse attention (rad_block_sdsa.h, Sdsa), the shortcut latent MoE
  * (rad_block_latent_moe.h, NemoChonkMoe) and the replicated clamped-relu^2 FFN (NemoChonkDense).
- * Not served yet: the MTP head (`mtp_*`, a drafter, optional), the Pixtral tower (`vision_encoder.*`):
- * neither is declared, so rad-convert leaves those tensors out.
+ * The MTP head (`mtp_*`, `mtp_layers.0.*`; mtp_vision_io.md §1) is a serial drafter
+ * (rad_block_ml5_mtp.h, Ml5Mtp) around one more Sdsa and NemoChonkMoe at layer index n_sub (72),
+ * declared when the deployment speculates (rad_ctx_draft_head) and by rad-convert, which declares
+ * at max_spec 4 and so keeps the head's tensors. Speculative decoding is not served yet
+ * (rad_block_gdp.h). The Pixtral tower (`vision_encoder.*`, `pre_mm_projector_norm`, `patch_merger`,
+ * `vision_language_adapter`; rad_block_vision.h, PixtralNative) is declared when the deployment
+ * gives the encoder a pass (RadBuildCtx::max_enc_patches) and the checkpoint carries it: its rows
+ * replace the [IMG] placeholders' embeddings before the embedding's reduce (mtp_vision_io.md §2.5;
+ * [IMG_BREAK]/[IMG_END] keep their text embeddings). The MTP head scatters the same rows into its
+ * own embedding (ImageRows).
  *
  * ============================== THE METADATA CONTRACT ==============================
  *
@@ -59,6 +67,8 @@
 #include "rad_block_sdsa.h"
 #include "rad_block_latent_moe.h"
 #include "chat.h"
+#include "rad_block_vision.h"
+#include "rad_block_ml5_mtp.h"
 
 #include <cmath>
 #include <cstring>
@@ -68,6 +78,10 @@
 
 namespace mistrallarge5 {
 using namespace rad::arch;
+
+/* The release's MTP depth (params.json mtp.n_layers = 1): its one layer, mtp_layers.0, owns weight
+ * group and layer index n_sub; anything grouped after the trunk starts past it. */
+constexpr int kMtpLayers = 1;
 
 /* One block of the schedule: its mixer, its FFN, and the sublayer indices the checkpoint uses. */
 struct Block {
@@ -87,6 +101,7 @@ struct Shape {
     GdpQ::Config      gdp{};          /* the checkpoint's heads (n_head = n_head_all); a rank splits */
     NemoChonkFfnShape moe{};          /* the routed and shared geometry (dense_ff = the `-` width) */
     int n_gdp = 0, n_sdsa = 0, n_dense = 0, n_moe = 0;
+    int n_mtp = 0;                    /* mtp.n_layers: 1 when the checkpoint carries the head */
 };
 
 static const char* gets(const RadModelMeta* m, const char* k) { return rad_meta_gets(m, k, ""); }
@@ -152,6 +167,7 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.ff_dense = meta->n_ff;
     s.clamp = rad_meta_getf(meta, "squared_relu_tanh_clamp_scale", 0.0);
 
+    s.n_mtp = (int)rad_meta_geti(meta, "mtp.n_layers", 0);
     s.wr.streams = rad_meta_geti(meta, "residual.wide_residual.num_residuals", 0);
     s.wr.max_forget = rad_meta_getf(meta, "residual.wide_residual.retention.max_forget", -1.0);
 
@@ -276,6 +292,43 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     return RAD_OK;
 }
 
+/* The MTP head this plugin serves (mtp_vision_io.md §1.1): one layer, megatron input norms, a
+ * NoPE sparse-attention mixer with its own indexer at the trunk's geometry, and a shortcut MoE at
+ * the trunk's MoE geometry (the draft config inherits every other key from the text config). A
+ * missing `mtp.*` key reads as the release's value; a stated different one is refused by name. */
+static int check_mtp(const RadModelMeta* m) {
+    auto str_is = [&](const char* k, const char* v) { return !has(m, k) || is(m, k, v); };
+    auto int_is = [&](const char* k, int64_t v) { return !has(m, k) || rad_meta_geti(m, k, v) == v; };
+    auto on = [&](const char* k) { return !has(m, k) || !off(m, k); };
+    const struct {
+        const char* what;
+        bool ok;
+    } need[] = {
+        { "one MTP layer (mtp.n_layers 1)", rad_meta_geti(m, "mtp.n_layers", 0) == 1 },
+        { "megatron input norms (mtp.norm_strategy)", str_is("mtp.norm_strategy", "megatron") },
+        { "a shortcut MoE layer (mtp.is_moe, mtp.shortcut_moe)",
+          on("mtp.is_moe") && on("mtp.shortcut_moe") },
+        { "NoPE attention (mtp.nope)", str_is("mtp.nope", "nope") &&
+                                           int_is("mtp.dsa.rope_head_dim", 0) },
+        { "an indexer of 4 heads x 128, top-2048, norm eps 1e-6, unshared",
+          int_is("mtp.dsa.n_heads", Sdsa::kIdxHeads) && int_is("mtp.dsa.head_dim", Sdsa::kIdxDim) &&
+              int_is("mtp.dsa.topk", Sdsa::kTopk) &&
+              (!has(m, "mtp.dsa.norm_eps") ||
+               rad_meta_getf(m, "mtp.dsa.norm_eps", 0.0) == Sdsa::kIdxEps) &&
+              !has(m, "mtp.dsa.sharing") && !has_child(m, "mtp.dsa.sharing") &&
+              off(m, "mtp.dsa.ssmax_scaling") },
+        { "a sequential MTP head (no mtp.dspark, no ragged attention)",
+          off(m, "mtp.dspark") && off(m, "mtp.ragged_attention") },
+    };
+    for (const auto& n : need)
+        if (!n.ok) {
+            fprintf(stderr, "radiance: mistrallarge5: the MTP head served is %s, and the "
+                            "checkpoint's differs\n", n.what);
+            return RAD_E_UNSUPPORTED;
+        }
+    return RAD_OK;
+}
+
 /* One all-reduce of [rows, n_embd] in place, or 0 at one rank. */
 static rad_op reduce(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false) {
     if (g.world <= 1) return 0;
@@ -324,8 +377,16 @@ struct Model {
     ActQ    act{}, route{};
     rad_weight token = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0;
+    /* The vision tower and the scatter of its rows into the embedding (0 when not declared). */
+    PixtralNative vision{};
+    ImageRows     inject{};
     WideEnter   enter{};
     WideReadout readout{};
+    /* The draft head and its layer (index n_sub), declared only when the deployment speculates. */
+    bool         want_mtp = false, have_mtp = false;
+    Ml5Mtp       mtp{};
+    Sdsa         mtp_sdsa{};
+    NemoChonkMoe mtp_moe{};
 };
 static std::unique_ptr<Model> models[MAX_SLOTS];
 static thread_local std::unique_ptr<Model> probe_model;
@@ -395,7 +456,8 @@ static int buffers(RadBuilder* b, Model& m) {
     m.y = bf("branch", { T, E });
     m.act.x = bf("normed", { T, E });
     RAD_ARCH_TRY(m.act.declare_qs(b, nm, g, "normed", E, 0, m.trunk_i8, true, m.trunk_g8));
-    if (s.n_moe) {
+    const bool need_moe = s.n_moe || m.want_mtp, need_sdsa = s.n_sdsa || m.want_mtp;
+    if (need_moe) {
         m.route.x = bf("route_normed", { T, E });
         RAD_ARCH_TRY(m.route.declare_qs(b, nm, g, "route_normed", E, 0, m.trunk_i8, true,
                                         m.trunk_g8));
@@ -405,7 +467,7 @@ static int buffers(RadBuilder* b, Model& m) {
     m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
     RAD_ARCH_TRY(rad_declare_logits(b, m.logits));
     if (!m.embd || !m.S || !m.rd || !m.y || !m.act.x || !m.final_hidden || !m.logit_input ||
-        !m.logits || (s.n_moe && !m.route.x))
+        !m.logits || (need_moe && !m.route.x))
         return RAD_E_INVAL;
 
     /* The blocks' scratch, shared by every layer of a kind (each declare binds the layer's own
@@ -415,7 +477,7 @@ static int buffers(RadBuilder* b, Model& m) {
         m.gdp_wire.out = m.y;
         RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, m.trunk_i8, m.trunk_g8));
     }
-    if (s.n_sdsa) {
+    if (need_sdsa) {
         m.sdsa_wire.in = m.act;
         m.sdsa_wire.out = m.y;
         RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire));
@@ -425,7 +487,7 @@ static int buffers(RadBuilder* b, Model& m) {
         m.dense_wire.out = m.y;
         RAD_ARCH_TRY(NemoChonkDense::declare_wire(b, nm, g, m.moe_shape, &m.dense_wire));
     }
-    if (s.n_moe) {
+    if (need_moe) {
         m.moe_wire.shortcut = m.route;
         m.moe_wire.in = m.act;
         m.moe_wire.out = m.y;
@@ -449,6 +511,38 @@ static WideWrite::Src write_src(Names& nm, int i, const char* conn) {
     return w;
 }
 
+/* The MTP head (rad_block_ml5_mtp.h) around its SDSA and shortcut-MoE layer at index n_sub: the
+ * same blocks as the trunk's, over the same scratch, binding the same core and index cache groups
+ * at its own layer, its weights under `mtp_layers.0` and its declared names under the `mtp` scope.
+ * Declared after the trunk's head, in the order draft_pass issues it. */
+static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
+    auto& g = m.g;
+    const int l = (int)m.s.n_sub;
+    (void)ctx;
+    Ml5Mtp::Wire w;
+    w.images = m.vision.on;
+    w.final_hidden = m.final_hidden;
+    w.logits = m.logits;
+    w.branch = m.y;
+    w.token = m.token;
+    w.head = m.head;
+    w.act = m.act;
+    w.route = m.route;
+    RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
+    RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
+                                    m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), &m.sdsa_caches,
+                                    m.sdsa_cfg));
+    RAD_ARCH_TRY(m.mtp.declare_join(b));
+    /* The head sums routed + shared itself (one stream, no wide write to do it). */
+    NemoChonkMoe::Config mc = m.moe_cfg;
+    mc.combine = true;
+    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, m.moe_wire,
+                                   Ml5Mtp::kPre));
+    RAD_ARCH_TRY(m.mtp.declare_head(b));
+    m.have_mtp = true;
+    return RAD_OK;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
         rad_build_slot(ctx) >= MAX_SLOTS)
@@ -467,16 +561,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "ranks\n", world);
         return RAD_E_UNSUPPORTED;
     }
-    if ((s.n_gdp && s.gdp.n_head_all % world) || (s.n_moe && s.moe.experts % world)) {
+    if ((s.n_gdp && s.gdp.n_head_all % world) ||
+        ((s.n_moe || (s.n_mtp && rad_ctx_draft_head(ctx))) && s.moe.experts % world)) {
         fprintf(stderr, "radiance: mistrallarge5: %lld GDP heads or %lld routed experts do not "
                         "split over %d ranks\n", (long long)s.gdp.n_head_all,
                 (long long)s.moe.experts, world);
         return RAD_E_UNSUPPORTED;
     }
-    if (ctx->max_spec > 0) {
-        fprintf(stderr, "radiance: mistrallarge5: speculative decoding is not served yet (the MTP "
-                        "head is not implemented)\n");
+    /* Speculation is not served: the GDP trunk's verify cannot roll back under the core's state
+     * layout (rad_block_gdp.h). A declare at max_spec > 0 still succeeds, because rad-convert
+     * declares there to write the MTP head; what is certainly a serve is refused here, the rest at
+     * the first verify step (GdpQ::step). --spec-ngram is only ever a serve. */
+    if (ctx->max_spec > 0 && ctx->draft_head_off) {
+        fprintf(stderr, "radiance: mistrallarge5: --spec-ngram %d: speculative decoding is not "
+                        "served (the GDP trunk's verify cannot roll back yet); serve with "
+                        "num-speculative-tokens: 0\n", ctx->max_spec);
         return RAD_E_UNSUPPORTED;
+    }
+    m.want_mtp = rad_ctx_draft_head(ctx) != 0;
+    if (m.want_mtp) {
+        if (s.n_mtp == 0) {
+            fprintf(stderr, "radiance: mistrallarge5: --num-speculative-tokens %d and the checkpoint "
+                            "carries no MTP head (mtp.n_layers); serve with 0\n", ctx->max_spec);
+            return RAD_E_UNSUPPORTED;
+        }
+        RAD_ARCH_TRY(check_mtp(meta));
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
     /* geom_from checked the SDSA core's heads (n_head / world, the one KV head replicated). */
@@ -485,13 +594,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.gdp_cfg.n_head = s.gdp.n_head_all / world;
     m.moe_shape = s.moe;
     m.sdsa_cfg.fp8_kv = Sdsa::fp8_kv_default(g);
-    if (s.n_moe) RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, &m.moe_cfg));
+    if (s.n_moe || m.want_mtp)
+        RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, &m.moe_cfg));
     /* The routed and shared updates are summed in the wide write (§4.5), not in the MoE. */
     m.moe_cfg.combine = false;
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
     RAD_ARCH_TRY(probe_trunk(b, m));
+    /* A container converted before the head was declared (or with --max-spec 0) has none of its
+     * tensors. Only a serve reads a container (rad-convert reads the checkpoint, which has them),
+     * so this is a speculative serve: refused by name rather than left to the missing weight.
+     * Asked through mtp_linear's name map, which the head's declare reuses. */
+    if (m.want_mtp) {
+        m.mtp.scope(ctx->scope);
+        RAD_ARCH_TRY(m.mtp.map_eh(b));
+        RadEncoding e{};
+        if (!weight_enc(b, m.mtp.nm.f("eh_proj.weight"), &e)) {
+            fprintf(stderr, "radiance: mistrallarge5: --num-speculative-tokens %d and the container "
+                            "has no MTP head (mtp_linear, mtp_layers.0.*: converted with --max-spec "
+                            "0, or before the head was declared); serve with 0\n", ctx->max_spec);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     /* The int8 trunk's activations are quantised per the trunk's scale group (declare_trunk). */
     g.i8_group = m.trunk_i8 ? m.trunk_g8 : 0;
     if (m.trunk_i8 && s.n_dense && s.ff_dense % m.trunk_g8) {
@@ -519,6 +644,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_INT("vocab_offset", g.vocab_off)),
                         RAD_WEIGHTS(m.token)),
                  {}, { m.embd });
+    /* Images: the tower's rows replace their [IMG] placeholders' embeddings before the exact
+     * reduce (rank 0 carries them, the others zeros, as nemotronh's MediaRows). Its weight groups
+     * follow the sublayers' and the MTP layer's: layer group n_sub belongs to the MTP head
+     * (mtp_layers.0, declared at layer index n_sub), so the tower starts at n_sub + 1 whether or
+     * not the deployment speculates, as hyv4flash puts its ViT after the draft layers. */
+    RAD_ARCH_TRY(m.vision.declare(b, meta, ctx, nm, g.n_embd, (int)s.n_sub + kMtpLayers));
+    if (m.vision.on) RAD_ARCH_TRY(m.inject.declare(b, g.max_tok, g.n_embd, m.embd));
     m.embed_ar = reduce(b, g, m.embd, true);
     if (!m.embed || (g.world > 1 && !m.embed_ar)) return RAD_E_INVAL;
     RAD_ARCH_TRY(m.enter.declare(b, g, s.wr, m.embd, m.S));
@@ -586,23 +718,60 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           RAD_WEIGHTS(m.head)),
                    { m.logit_input }, { m.logits });
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
+    if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, ctx));
     rad_note(b,
              "NemoChonk-Nano (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
-             "sparse attention, %d dense FFN, %d shortcut MoE; a %lld-stream wide residual; %s trunk",
+             "sparse attention, %d dense FFN, %d shortcut MoE; a %lld-stream wide residual; %s trunk; "
+             "MTP draft head %s; Pixtral tower %s",
              world, s.blocks.size(), (long long)s.n_sub, s.n_gdp, s.n_sdsa, s.n_dense, s.n_moe,
-             (long long)s.wr.streams, g.w_bf16 ? "bf16" : "int8");
+             (long long)s.wr.streams, g.w_bf16 ? "bf16" : "int8",
+             m.have_mtp ? "enabled" : "disabled", m.vision.on ? "on" : "off");
     return RAD_OK;
+}
+
+/* One draft pass (RadBatch::draft_pass): a history pass (< 0) over every row of the trunk step,
+ * its MoE and head at the proposal rows, or round r > 1 at one row a sequence. */
+static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
+    if (!m.have_mtp || batch->draft_pass == 1) {
+        rad_step_fail(c, "mistrallarge5: no MTP draft head is declared, or a draft round 1 pass "
+                         "(the history pass carries round 1)");
+        return;
+    }
+    if (!m.mtp.images.ok(batch, batch->n_tok)) {
+        rad_step_fail(c, "mistrallarge5: image rows need a declared vision tower and row data");
+        return;
+    }
+    m.mtp.step_inputs(c, batch);
+    m.mtp_sdsa.step(c, batch);
+    /* A history pass with no proposal row fills the draft caches and ends there. */
+    if (batch->draft_pass < 0 && batch->n_draft_out <= 0) return;
+    m.mtp.step_join(c, batch);
+    m.mtp_moe.step_rows(c, Ml5Mtp::head_rows(batch));
+    m.mtp.step_head(c, batch);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = *models[rad_slot(c)];
     const int64_t T = batch->n_tok, E = m.g.n_embd;
-    if (batch->enc || batch->draft_pass) {
-        rad_step_fail(c, "mistrallarge5: no vision encoder or drafter is declared (text only)");
+    if (batch->enc) {
+        if (!m.vision.on) {
+            rad_step_fail(c, "mistrallarge5: an encoder pass, and no vision tower is declared");
+            return;
+        }
+        m.vision.step(c, batch);
+        return;
+    }
+    if (batch->draft_pass) {
+        draft_pass(c, m, batch);
+        return;
+    }
+    if (!m.inject.ok(batch, T)) {
+        rad_step_fail(c, "mistrallarge5: image rows need a declared vision tower and row data");
         return;
     }
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
                 brows(m.embd, T));
+    m.inject.step(c, batch, T, E);
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     m.enter.step(c, m.embd, m.S, T);
     for (const Layer& l : m.layers) {
@@ -630,8 +799,18 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
-    /* Every declare is the same graph at any max_tok; no drafter, no encoder. */
+    /* Every declare is the same graph at any max_tok. The vision tower's rows per output row (the
+     * 2 x 2 merge), so an encoder pass bound is whole merged rows. No draft depth, although the
+     * metadata states the MTP head (mtp.n_layers 1, mtp.depth 3): speculation is not served yet
+     * (rad_block_gdp.h), so num-speculative-tokens `auto` must resolve to 0, not to a depth the
+     * first verify step refuses. When the GDP verify is served this reports mtp.depth (a serial
+     * head, any depth runs, so not fixed). */
     out->shape_probe_ok = 1;
+    if (PixtralNative::present(meta)) {
+        if (rad_meta_geti(meta, "vision_encoder.spatial_merge_size", 0) != 2)
+            return RAD_E_UNSUPPORTED;
+        out->enc_merge = 4;
+    }
     return RAD_OK;
 }
 }  // namespace mistrallarge5

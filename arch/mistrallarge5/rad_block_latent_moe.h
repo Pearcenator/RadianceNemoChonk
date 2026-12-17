@@ -486,11 +486,17 @@ struct NemoChonkMoe {
     }
 
     /* shortcut, in -> out (and sout), overwriting both. In declaration order. */
-    void step(RadCtx* c, const RadBatch* batch) const {
-        const int64_t T = batch->n_tok;
+    void step(RadCtx* c, const RadBatch* batch) const { step_impl(c, batch, batch->n_tok); }
+    /* The same over the first `T` rows of the wires only (the MTP head's history pass runs its
+     * MoE at the proposal rows, gathered to the front: rad_block_ml5_mtp.h). */
+    void step_rows(RadCtx* c, int64_t T) const { step_impl(c, nullptr, T); }
+
+private:
+    void step_impl(RadCtx* c, const RadBatch* batch, int64_t T) const {
         fc1.step(c, w.shortcut, w.lat.x, T);
         lat_q.step(c, T);
-        moe.step(c, batch);
+        if (batch) moe.step(c, batch);
+        else       moe.step_rows(c, T);
         ln_nq.step(c, T, w_lnorm, w.lat.x, w.ln);
         fc2.step(c, w.ln, w.out, T);
         shared.step(c, T);

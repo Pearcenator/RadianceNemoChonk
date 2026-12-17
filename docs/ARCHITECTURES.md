@@ -22,7 +22,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/ernie55` | `ernie55` | Baidu ERNIE-5.5-Flash-Preview, IQ8R / block-FP8 trunk, MXFP4 or IQR-V4 experts, bf16 or i8 DSA latent cache, TP3 EP, DSpark drafter |
 | `arch/gptoss` | `gptoss` | OpenAI GPT-OSS 20B (24L/32E) & 120B (36L/128E), alternating 128-window & full sink GQA 64/8 (`head_dim` 64), YaRN 131K, Harmony reasoning & tools, IQ8R trunk + IQR-V4 experts, TP 1/2/4/8 |
 | `arch/bailing_hybrid*` | `bailing_hybrid` | Ling-3.0-flash / tiny (IQ8R + 5 GGUF variants: `iq4_nl`, `q4_K_M`, `q5_K_M`, `q6_K`, `q8_0`), MLA paged prefill |
-| `arch/mistrallarge5` (port in progress) | `mistrallarge5` | Mistral NemoChonk-Nano-95B-A7B-Preview: hybrid GDP linear attention + sparse MQA attention, MoE, wide residuals; text only so far (no vision, no MTP). Tekken v15 tokenizer via `tools/tekken_to_hf.py`, `[THINK]` reasoning and `[TOOL_CALLS]` tools, `reasoning_effort` low / high / max (see below) |
+| `arch/mistrallarge5` (port in progress) | `mistrallarge5` | Mistral NemoChonk-Nano-95B-A7B-Preview (native `params.json` release): gated DeltaProduct linear attention (3 Householder steps) + DSA-indexed sparse MQA (1 KV head of 256), shortcut latent MoE (512 experts, top-10, 1 shared), 3-stream wide residual; BF16 trunk as stored + MXFP4 experts copied bit-exact, TP 1/2/4, optional FP8 core KV. Pixtral vision tower and MTP draft head declared; speculation not served yet (see below). NemoChonk-Flash's variant switches are refused by name. Tekken v15 via `tools/tekken_to_hf.py`, `[THINK]` reasoning, `[TOOL_CALLS]` tools, `reasoning_effort` low / high / max (see below) |
 | `arch/nemotronh` | `nemotronh` | NVIDIA Nemotron-3.5-Bolt-74B-A9B hybrid Mamba/attention/MoE, IQ2_XXS/IQ8R, LiliCorr drafter |
 | `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R |
 | `arch/inkling2` | `inkling2` | Inkling 2 Mini loop backbone, relative attention (`RADIANCE_REL_COMPACT_MIN`), vision, DFlash2, `hc=1` control vector |
@@ -147,19 +147,27 @@ TP 1/2/4/8 splits query heads, experts and the dense layer-0 FFN; the router sta
 
 ### Mistral NemoChonk-Nano-95B-A7B-Preview (`mistrallarge5`)
 
-The release is Mistral's consolidated format: `params.json`, `consolidated-*.safetensors` and `tekken.json`, with no `tokenizer.json` and no chat template. The model plugin is being ported (text only); the tokenizer, template and reply parsing are in place.
+The release is Mistral's consolidated format: `params.json`, `consolidated-*.safetensors` and `tekken.json`, with no `tokenizer.json` and no chat template. The plugin serves the model from Mistral's native release: `rad-convert` reads `params.json` and the `consolidated-*` shards directly. The tokenizer, template, reply parsing, the vision tower and the MTP head's declares are in place. Full-model parity with a PyTorch reference is in progress, and the gfx1201 rows in `libr4d` are under GPU bring-up.
 
 **Tokenizer.** Convert `tekken.json` (Tekken v15, 262144 ids: 1000 specials, then BPE rank r at id r + 1000) to a HuggingFace `tokenizer.json` (plus a `tokenizer_config.json` naming `<s>` / `</s>`, read from the same directory) and pass it to `rad-convert`:
 
 ```sh
-python3 tools/tekken_to_hf.py /srv/models/NemoChonk-Nano/tekken.json /srv/models/NemoChonk-Nano/hf-tok
-rad-convert ... --tokenizer /srv/models/NemoChonk-Nano/hf-tok/tokenizer.json \
-  --chat-template deploy/chat-templates/mistrallarge5.jinja
+python3 tools/tekken_to_hf.py /srv/models/NemoChonk-Nano/tekken.json /srv/models/NemoChonk-Nano/hf-tok --chat-template deploy/chat-templates/mistrallarge5.jinja
+rad-convert /srv/models/NemoChonk-Nano -o nemochonk-nano-native.rad \
+    --recipe data/recipes/nemochonk-nano-native.recipe \
+    --tokenizer /srv/models/NemoChonk-Nano/hf-tok/tokenizer.json \
+    --chat-template deploy/chat-templates/mistrallarge5.jinja
 ```
+
+Run `rad-convert` from the repository root (the recipe names codebook files from there). The release's `qscale_weight` tensors are reported as unread; that is expected.
+
+`tools/tekken_to_hf.py` writes `add_bos_token: true`, so a raw `/v1/completions` prompt starts with one `<s>`. A chat render drops the template's own `<s>` before the tokenizer adds its BOS, so the chat prompt has one too (`core/server/oai.cpp`).
 
 Tiktoken merges the lowest-ranked pair; the converter writes every two-token split of every token as a merge, ordered by the merged token's rank, with `ignore_merges`. That is the same encoder. The pre-tokenizer is `config.pattern` (right-aligned digit groups of three). It carries a dead `\p{N}{1,2}` after the digit rule, which the loader drops with the rule. Specials are added tokens: template literals become control ids, and caller text that spells them stays text, as `mistral_common` encodes it. Checking against `tools/tekken_ref.py`, an independent tiktoken-style encoder that reads `tekken.json` directly, gave identical ids and an exact decode round trip on 17 files (about 290 KB: prose, code, numbers, 10 scripts, emoji, whitespace, every named special, fuzz), with special parsing both on and off (`rad-tokcheck --hf-dir … --roundtrip`, see [`docs/TOOLS.md`](TOOLS.md)).
 
-**Template.** `deploy/chat-templates/mistrallarge5.jinja` follows `mistral_common`'s v15 renderer (`InstructTokenizerV15` and `InstructRequestNormalizerV15`); `tools/mistrallarge5_chat_check.py` checks it string for string against a restatement of those rules.
+**MTP.** The release's one-layer MTP head (`mtp_linear`, `mtp_norm*`, `mtp_layers.0.*`: an SDSA mixer and a shortcut MoE on one residual stream, sharing the trunk's embedding and head) is a serial drafter, `arch/mistrallarge5/rad_block_ml5_mtp.h`. `rad-convert` declares at `--max-spec 4` by default and so writes it. **Speculative decoding is not served yet**: the GDP trunk's verify (`gdp_update`, one state a candidate) needs 1 + max_spec state slots a sequence, and the core gives a recurrent group two (the anchor form's), so a rejected draft resumes from the wrong state; on the host, with `--debug-draft-oracle`, greedy text left the plain run's within 3-16 tokens. Serving it needs an anchor-form `gdp_update` (see `arch/mistrallarge5/rad_block_gdp.h`). Until then the probe states no draft depth, so `num-speculative-tokens: auto` (the default) is 0; `spec-ngram`, and `num-speculative-tokens` > 0 on a container without the head, are refused at startup; `num-speculative-tokens` > 0 on a container with the head starts and stops the engine at the first verify step. Its draft core and index caches follow the trunk's `kv-cache-dtype` (the checkpoint states `mtp.dsa.fp8_kv_cache: false`; vLLM serves it FP8 anyway). The head's logits match `nemochonk-ref/golden/mtp_ref.py` (cos 0.99997, same greedy drafts over three rounds) given the same trunk hidden; that reference accepts 76 % / 48 % / 29 % of drafts 1-3 on a greedy continuation, about 2.5 tokens a verify step.
+
+**Template.** `deploy/chat-templates/mistrallarge5.jinja` renders prompts that match a restatement of `mistral_common`'s v15 rules (`InstructTokenizerV15` and `InstructRequestNormalizerV15`); `tools/mistrallarge5_chat_check.py` checks the template string for string against that restatement. `mistral_common` itself is not installed or run here.
 
 - `<s>`, then each system message in place as `[SYSTEM_PROMPT]…[/SYSTEM_PROMPT]`.
 - Before the first user turn: `[AVAILABLE_TOOLS][…][/AVAILABLE_TOOLS]` (tools as `{"type","function":{"name","description","parameters"}}`, Python `json.dumps` spacing), then `[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]`.
@@ -171,7 +179,16 @@ Tiktoken merges the lowest-ranked pair; the converter writes every two-token spl
 - The model has no off level. `enable_thinking: false` (Radiance's spelling of a client's `none` / `minimal`) renders `low`.
 - A `json_schema` template kwarg (an object) goes into the settings ahead of `reasoning_effort`, as `mistral_common` writes a `response_format`. The server does not fill it from `response_format`; structured output goes through the grammar.
 
-**Replies.** `arch/mistrallarge5/chat.h` is the plugin's `RadChatFormat`. It declares `[THINK]`/`[/THINK]` reasoning that the model opens, and object-form calls `[TOOL_CALLS]NAME[ARGS]{…}` with no close (the object ends the call), so parallel calls run back to back. `[TOOL_CALLS]` ends an unclosed think block, and the lazy grammar triggers on it. These are the rules of vLLM's `MistralParser`. Tested in `tests/mistrallarge5_chat_test.cpp`.
+**Replies.** `arch/mistrallarge5/chat.h` is the plugin's `RadChatFormat`. It declares `[THINK]`/`[/THINK]` reasoning that the model opens, and object-form calls `[TOOL_CALLS]NAME[ARGS]{…}` with no close (the object ends the call), so parallel calls run back to back. `[TOOL_CALLS]` ends an unclosed think block, and the lazy grammar triggers on it. These are the rules of vLLM's `MistralParser`. The plugin exports it (`RAD_ARCH_CHAT_FORMAT` in `mistrallarge5.cpp`), and it must: the template names `[TOOL_CALLS]` and `[THINK]`, so llama.cpp's hand-written Mistral handler claims it and the template analysis declines to describe it. Without the declaration, replies come back as unsplit content and every request with tools is refused. Tested in `tests/mistrallarge5_chat_test.cpp`. To check a container offline, run `rad-chatparse --request REQ.json --rad MODEL.rad --reply FILE`. It covers the prompt, grammar, buffered parse and SSE reassembly, with no weights.
+
+**Requests.** `reasoning_effort` `low`/`high`/`max` passes straight to the template. Unset means `high`. `none`/`minimal` set `enable_thinking: false`, which renders `low`. Any other word is a 400 that names the three levels. Clients that send OpenAI's `medium` (or `xhigh`) need a deployment map, such as `reasoning-effort-map: medium=high,xhigh=max`. `tool_choice: required` or a named function gives a whole-turn grammar (reasoning, then calls). `auto` gives a lazy grammar that triggers on `[TOOL_CALLS]`. The stream carries `reasoning_content` and `tool_calls` deltas. Call ids are the server's, because v15 writes no `[CALL_ID]`. The parser differs from vLLM's in four places, all off the model's normal path:
+
+- It keeps trailing whitespace inside reasoning, where vLLM strips it.
+- It keeps a duplicate `[THINK]` inside reasoning, or a stray `[/THINK]` after the block closes, as text. vLLM absorbs them.
+- It reads text after a call's closing brace as content.
+- It does not accept the legacy `name{…}` form without `[ARGS]`.
+
+**Vision.** `arch/mistrallarge5/rad_block_vision.h` serves the Pixtral tower (30 blocks, width 2048, 16 heads, 2-D rotary, 2 x 2 patch merge, tanh-GELU adapter into 3072) in BF16 under Mistral's consolidated names; q and k rows are permuted within each head at convert time so the interleaved rotary runs on `pixtral_rope`. Its rows replace the `[IMG]` placeholders' embeddings before the embedding's reduce; `[IMG_BREAK]`/`[IMG_END]` keep their text embeddings. Pictures are prepared as `mistral_common` (>= 2.0.0rc1) prepares them: sides over 1540 scaled with Python's `round`, ceiled to 28, alpha over white, OpenCV `INTER_AREA` on float pixels, CLIP mean/std (`mm::VisionConfig::pixtral_mistral_common`). A container converted before the tower was declared has no `radiance.encoder` and stays text only; reconvert to serve images. Tested in `tests/mistrallarge5_vision_test.cpp` against `nemochonk-ref/golden/vision_ref.py`.
 
 **Open.** Whether `low` writes an empty `[THINK][/THINK]` or no block is model behavior; both parse. Images render as one `[IMG]` placeholder (single trailing image first); the `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` expansion belongs to the vision path, which is not ported. Recommended sampling: `temperature 1.0`, `top_p 1.0`, `min_p 0.005`.
 

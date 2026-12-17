@@ -19,7 +19,7 @@
  * here is what makes the decoder render them as text for the parser (chatfmt.h,
  * chat_format_markers).
  *
- * The plugin exports this with
+ * The plugin exports this (mistrallarge5.cpp) with
  *
  *   inline const RadChatFormat* chat_format(const RadModelMeta*) { return mistrallarge5_chat_format(); }
  *   RAD_ARCH_CHAT_FORMAT(mistrallarge5)

@@ -53,9 +53,21 @@
  * each row's state written to its own column), prefill sequences run `ple_conv` with has_init
  * (ctx_lens) and gdp_chunk, which commits only the final state. Both start from zeros at context 0.
  *
- * Speculative decoding is refused (Geom::max_spec > 0). gdp_update's verify keeps one complete
- * candidate state a window row (per_candidate), which is correct but needs a state_idx row of
- * 1 + max_spec slots; nothing here has been run with a drafter, and MTP is not ported yet.
+ * Speculative decoding is NOT served. gdp_update's verify keeps one complete candidate state a
+ * window row (per_candidate: row t writes state_idx column t, the next step reads column
+ * num_accepted - 1), which needs 1 + max_spec distinct slots a sequence. Under n_spec > 0 the core
+ * gives a RAD_KV_LINEAR group two (the committed state and the anchor form's replay records,
+ * core/mem/kv.cpp KVGroupPlan::state_copies) and a state_idx row of six columns, 0-2 naming the
+ * first slot and 3-5 the second, so candidates overwrite each other and a rejection resumes from
+ * the wrong state. Measured on the host (libref, the native container cut to its first 1 / 3 / 4
+ * blocks, --spec-ngram 3 with --debug-draft-oracle): greedy text leaves the plain run's at token
+ * 3 / 16 / 16, 1 / 8 / 8 of ~170 oracle drafts accepted. Serving it needs an anchor-form
+ * gdp_update (one committed state and per-token replay records, as kda_update's `anchor`).
+ *
+ * A declare at max_spec > 0 still succeeds, so rad-convert's default (--max-spec 4) writes the MTP
+ * head and the head's graph is lint-stepped; step() refuses any decode sequence with more than one
+ * row (a verify window), and the plugin refuses what it can tell is a speculative serve
+ * (mistrallarge5.cpp declare()).
  *
  * Tensor parallelism: whole heads a rank (24 = 12 x 2 = 6 x 4); uneven splits are refused.
  */
@@ -181,11 +193,6 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                 (long long)cfg.head_v, (long long)cfg.householder);
         return RAD_E_UNSUPPORTED;
     }
-    if (g.max_spec > 0) {
-        fprintf(stderr, "radiance: gdp: speculative decoding is not served yet (the gated "
-                        "DeltaProduct's candidate-state rollback has not been run with a drafter)\n");
-        return RAD_E_UNSUPPORTED;
-    }
     if (!w.h.x || !w.in || !w.ab || !w.qkv || !w.core || !w.o.x || !w.out) return RAD_E_INVAL;
     const auto grp = grp_layer(l);
     const int64_t H = cfg.n_head, n = cfg.householder;
@@ -307,6 +314,12 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
+    if (DT > D) {   /* a decode sequence with drafts to verify: not served (see the header) */
+        rad_step_fail(c, "mistrallarge5 GDP: speculative verify is not served (gdp_update keeps a "
+                         "state a candidate, and the core gives a recurrent group two a sequence); "
+                         "serve with num-speculative-tokens: 0");
+        return;
+    }
     for (int verify = 1; verify >= 0; --verify) {
         const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
         if (!seqs) continue;

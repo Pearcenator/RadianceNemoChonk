@@ -167,7 +167,8 @@ Data make(const Case& c) {
 
 struct Bufs { const void *qkv, *ab, *alog, *dtb, *idx, *cu, *acc, *init; void *state, *o; };
 
-int launch_gdp(const Case& c, const Data& d, const Bufs& b, Fn fn, RadStream stream = nullptr) {
+int launch_gdp(const Case& c, const Data& d, const Bufs& b, Fn fn, RadStream stream = nullptr,
+               void* scratch = nullptr, int64_t scratch_bytes = 0) {
     const int H = c.H, V = c.V, n = c.n, T = d.T;
     const uint16_t* base = (const uint16_t*)b.qkv;
     const uint16_t* abb = (const uint16_t*)b.ab;
@@ -193,8 +194,35 @@ int launch_gdp(const Case& c, const Data& d, const Bufs& b, Fn fn, RadStream str
     P.s("dtype", "bf16");
     RadArgs a{};
     a.t = t.data(); a.n_t = (int)t.size(); a.p = P.p.data(); a.n_p = (int)P.p.size();
+    a.scratch = scratch; a.scratch_bytes = scratch_bytes;
     return fn(&a, stream);
 }
+
+/* gdp_chunk's scratch at this case's M, from the row's own hook (0: the row asks for none). */
+int64_t chunk_scratch_bytes(const Case& c, const Data& d, const RadKernelInfo* k) {
+    if (!k->scratch) return 0;
+    Params P;
+    P.i("M", d.T); P.i("heads", c.H); P.i("head_k", K); P.i("head_v", c.V); P.i("householder", c.n);
+    P.i("chunk", c.chunk_param); P.s("dtype", "bf16");
+    RadArgs a{};
+    a.p = P.p.data(); a.n_p = (int)P.p.size();
+    return k->scratch(&a);
+}
+
+/* A device scratch buffer, poisoned so a read of anything the preamble did not write shows. */
+struct Scratch {
+    void* p = nullptr;
+    int64_t bytes = 0;
+    explicit Scratch(int64_t b) : bytes(b) {
+        if (b > 0) {
+            hipcheck(hipMalloc(&p, (size_t)b), "scratch");
+            hipcheck(hipMemset(p, 0xff, (size_t)b), "scratch poison");
+        }
+    }
+    ~Scratch() { if (p) (void)hipFree(p); }
+    Scratch(const Scratch&) = delete;
+    Scratch& operator=(const Scratch&) = delete;
+};
 
 /* gdp_update in prefill mode: the same operands, mode "prefill". */
 int launch_gdp_prefill(const Case& c, const Data& d, const Bufs& b, Fn fn) {
@@ -251,24 +279,36 @@ void check_case(const Case& c, const KernelPlugin& r4d, const KernelPlugin& ref,
     Bufs hb{ d.qkv.data(), d.ab.data(), d.alog.data(), d.dtb.data(), d.idx.data(), d.cu.data(),
              d.acc.data(), d.init.data(), rs.data(), ro.data() };
     const int rrc = prefill_mode ? launch_gdp_prefill(c, d, hb, rk->launch) : launch_gdp(c, d, hb, rk->launch);
-    DevData dd(d);
-    const int drc = prefill_mode ? launch_gdp_prefill(c, d, dd.bufs(), dk->launch)
-                                 : launch_gdp(c, d, dd.bufs(), dk->launch);
-    hipcheck(hipDeviceSynchronize(), "sync");
-    if (rrc != RAD_OK || drc != RAD_OK) {
-        std::printf("  %-70s ref rc %d, card rc %d  FAIL\n", c.name, rrc, drc);
-        ++g_fail;
-        return;
+    /* gdp_chunk twice: the fused kernel (no scratch) and the split prep + scan (the row's
+     * scratch); gdp_update once. */
+    const int forms = c.chunk ? 2 : 1;
+    for (int f = 0; f < forms; ++f) {
+        DevData dd(d);
+        Scratch scr(c.chunk && f == 1 ? chunk_scratch_bytes(c, d, dk) : 0);
+        if (c.chunk && f == 1 && !scr.p) {
+            std::printf("  %-70s the row asks for no scratch  FAIL\n", c.name);
+            ++g_fail;
+            continue;
+        }
+        const int drc = prefill_mode ? launch_gdp_prefill(c, d, dd.bufs(), dk->launch)
+                                     : launch_gdp(c, d, dd.bufs(), dk->launch, nullptr, scr.p, scr.bytes);
+        hipcheck(hipDeviceSynchronize(), "sync");
+        const std::string name = std::string(c.name) + (!c.chunk ? "" : f ? " [split]" : " [fused]");
+        if (rrc != RAD_OK || drc != RAD_OK) {
+            std::printf("  %-70s ref rc %d, card rc %d  FAIL\n", name.c_str(), rrc, drc);
+            ++g_fail;
+            continue;
+        }
+        double onorm = 0, sma = 0;
+        const double eo = rel_l2_bf(ro, dd.o.get(), &onorm);
+        const double es = rel_l2_f(rs, dd.state.get(), &sma);
+        /* Untouched slots and a dead sequence's rows must match exactly; rel_l2 covers both, and a
+         * zero reference must still be a real answer. */
+        const bool ok = eo < kOutTol && es < kStateTol && onorm > 0 && std::isfinite(sma);
+        std::printf("  %-70s o rel_l2 %.2e  state rel_l2 %.2e (max abs %.1e)  %s\n", name.c_str(), eo, es,
+                    sma, ok ? "PASS" : "FAIL");
+        if (!ok) ++g_fail;
     }
-    double onorm = 0, sma = 0;
-    const double eo = rel_l2_bf(ro, dd.o.get(), &onorm);
-    const double es = rel_l2_f(rs, dd.state.get(), &sma);
-    /* Untouched slots and a dead sequence's rows must match exactly; rel_l2 covers both, and a
-     * zero reference must still be a real answer. */
-    const bool ok = eo < kOutTol && es < kStateTol && onorm > 0 && std::isfinite(sma);
-    std::printf("  %-70s o rel_l2 %.2e  state rel_l2 %.2e (max abs %.1e)  %s\n", c.name, eo, es, sma,
-                ok ? "PASS" : "FAIL");
-    if (!ok) ++g_fail;
 }
 
 /* The chunk must agree with the sequential recurrence on the same inputs (gdp_update prefill). */
@@ -278,7 +318,8 @@ void check_chunk_vs_update(const Case& c, const KernelPlugin& r4d) {
     const RadKernelInfo* uk = r4d.row("gdp_update_k128_bf16");
     DevData a(d), b(d);
     Case cc = c; cc.chunk = true;
-    const int r1 = launch_gdp(cc, d, a.bufs(), ck->launch);
+    Scratch scr(chunk_scratch_bytes(cc, d, ck));
+    const int r1 = launch_gdp(cc, d, a.bufs(), ck->launch, nullptr, scr.p, scr.bytes);
     const int r2 = launch_gdp_prefill(c, d, b.bufs(), uk->launch);
     hipcheck(hipDeviceSynchronize(), "sync");
     double sma = 0;
@@ -286,7 +327,7 @@ void check_chunk_vs_update(const Case& c, const KernelPlugin& r4d) {
     const double es = rel_l2_f(b.state.get(), a.state.get(), &sma);
     const bool ok = r1 == RAD_OK && r2 == RAD_OK && eo < kOutTol && es < kStateTol;
     std::printf("  %-70s o rel_l2 %.2e  state rel_l2 %.2e  %s\n",
-                (std::string(c.name) + ": chunk vs update prefill").c_str(), eo, es, ok ? "PASS" : "FAIL");
+                (std::string(c.name) + ": chunk [split] vs update prefill").c_str(), eo, es, ok ? "PASS" : "FAIL");
     if (!ok) ++g_fail;
 }
 
@@ -439,9 +480,12 @@ void perf(const KernelPlugin& r4d) {
             c.edges = false;
             const Data d = make(c);
             DevData dd(d);
-            const float us = 1e3f * time_ms([&] { (void)launch_gdp(c, d, dd.bufs(), ck->launch); }, 20);
-            std::printf("  gdp_chunk   heads %2d  prefill M=%4d (one sequence)      %9.1f us  (%.2f us a token)\n",
-                        H, M, us, us / M);
+            Scratch scr(chunk_scratch_bytes(c, d, ck));
+            const float uf = 1e3f * time_ms([&] { (void)launch_gdp(c, d, dd.bufs(), ck->launch); }, 20);
+            const float us = 1e3f * time_ms([&] {
+                (void)launch_gdp(c, d, dd.bufs(), ck->launch, nullptr, scr.p, scr.bytes); }, 20);
+            std::printf("  gdp_chunk   heads %2d  prefill M=%4d (one sequence)  fused %9.1f us  split %9.1f us"
+                        "  (%.2f us a token, scratch %.1f MB)\n", H, M, uf, us, us / M, scr.bytes / 1e6);
         }
         for (int N : { 1, 8, 32 }) {
             Case c{ "perf", false, std::vector<int>(N, 1) };
