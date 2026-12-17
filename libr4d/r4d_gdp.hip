@@ -35,6 +35,7 @@
 #include "r4d_common.h"
 #include "r4d_gdn_args.h"
 #include "r4d_gdn_wmma.h"
+#include "rad_gdp_anchor.h"
 
 #define GKD   128               // head_k, compiled in
 #define GVS    32               // state rows a workgroup
@@ -61,6 +62,8 @@ struct GdpArgs {
   int H, V, n, verify;
   float scale, eps;
   int N;                             // sequences (gdp_chunk's prep kernel walks cu)
+  // `state_form` anchor (abi/rad_gdp_anchor.h): the record layout, in floats of a head's block.
+  int anchor, groups, gstr, fstr, tmax;
 };
 
 __device__ __forceinline__ float bfv(unsigned short h) {
@@ -96,6 +99,12 @@ __device__ __forceinline__ float wave_sum(float x) {
   for (int m = 16; m >= 1; m >>= 1) x += __shfl_xor(x, m, 32);
   return x;
 }
+// Under `state_form` anchor: head h's block of sequence s's scratch slot (state_idx column
+// width / 2), or null when the sequence names none.
+__device__ __forceinline__ float* anchor_block(const GdpArgs& g, int s, int h) {
+  const long scr = g.sidx[(long)s * g.is0 + (long)(g.iw / 2) * g.is1];
+  return scr >= 0 && scr < g.slots ? g.state + scr * g.ss0 + (long)h * g.ss1 : nullptr;
+}
 
 
 // =============================================================================== gdp_update
@@ -110,14 +119,61 @@ __device__ __forceinline__ float wave_sum(float x) {
 // step spreads over.
 #define UROWL 4                 // lanes a state row
 #define UTHR (GVS * UROWL)
+
+// One Householder step on the lane's 32 columns of its row: u = beta (v - S k), S += u k^T, the
+// dot a lane's 32 terms in two chains and two xor shuffles. The token loop and the anchor replay
+// both run this, so a replayed token updates the state exactly as the step that recorded it did.
+__device__ __forceinline__ void gdp_step(float (&S)[32], const float* kj, float beta, float v,
+                                         int part) {
+  float4 kk[8];
+#pragma unroll
+  for (int m = 0; m < 8; ++m) kk[m] = *(const float4*)&kj[4 * (part + 4 * m)];
+  float p0 = 0.f, p1 = 0.f;
+#pragma unroll
+  for (int m = 0; m < 8; m += 2) {
+    p0 = __builtin_fmaf(S[4 * m], kk[m].x, p0);
+    p0 = __builtin_fmaf(S[4 * m + 1], kk[m].y, p0);
+    p0 = __builtin_fmaf(S[4 * m + 2], kk[m].z, p0);
+    p0 = __builtin_fmaf(S[4 * m + 3], kk[m].w, p0);
+    p1 = __builtin_fmaf(S[4 * m + 4], kk[m + 1].x, p1);
+    p1 = __builtin_fmaf(S[4 * m + 5], kk[m + 1].y, p1);
+    p1 = __builtin_fmaf(S[4 * m + 6], kk[m + 1].z, p1);
+    p1 = __builtin_fmaf(S[4 * m + 7], kk[m + 1].w, p1);
+  }
+  float pred = p0 + p1;
+  pred += __shfl_xor(pred, 1, 32);
+  pred += __shfl_xor(pred, 2, 32);
+  const float u = beta * (v - pred);
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    S[4 * m]     = __builtin_fmaf(u, kk[m].x, S[4 * m]);
+    S[4 * m + 1] = __builtin_fmaf(u, kk[m].y, S[4 * m + 1]);
+    S[4 * m + 2] = __builtin_fmaf(u, kk[m].z, S[4 * m + 2]);
+    S[4 * m + 3] = __builtin_fmaf(u, kk[m].w, S[4 * m + 3]);
+  }
+}
+
+__device__ __forceinline__ void store_row(float* sp, const float (&S)[32], int part) {
+#pragma unroll
+  for (int m = 0; m < 8; ++m)
+    *(float4*)(sp + 4 * (part + 4 * m)) = make_float4(S[4 * m], S[4 * m + 1], S[4 * m + 2], S[4 * m + 3]);
+}
+
+// Under `state_form` anchor a verify reads column 0 (the committed state), replays the last
+// window's first num_accepted records from its group's copy (abi/rad_gdp_anchor.h; this
+// workgroup's 32-row slice is group `sl`), publishes the result to column 0, and runs its rows
+// from there, writing each row's record instead of a state and, last, the group's count. A
+// prefill under anchor commits column 0 as per_candidate does and clears the count.
 __global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
   __shared__ float kn[GMAXN + 1][GKD];          // the n keys, then the query (scaled)
+  __shared__ float rh[RAD_GDP_ANCHOR_HDR];      // a replayed record's alpha and betas
   const int sl = blockIdx.x, h = blockIdx.y, s = blockIdx.z, tid = threadIdx.x;
   const int part = tid & (UROWL - 1), e = sl * GVS + (tid >> 2), w = tid >> 5, lane = tid & 31;
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0) return;
   const int na = g.acc ? g.acc[s] : 1;
-  const int rcol = g.verify ? na - 1 : 0;
+  const bool anchor_verify = g.anchor && g.verify;
+  const int rcol = g.verify && !g.anchor ? na - 1 : 0;
   if (rcol < 0 || rcol >= g.iw) return;
   const long read = g.sidx[(long)s * g.is0 + (long)rcol * g.is1];
   unsigned short* orow = g.o + (long)h * g.V + e;
@@ -131,6 +187,35 @@ __global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
   const int n = g.n;
   float S[32];
   const float alog = g.alog[h], dtb = g.dtb[h];
+  float* const blk = g.anchor ? anchor_block(g, s, h) : nullptr;   // the scratch block
+  float* const sp_read = g.state + read * g.ss0 + (long)h * g.ss1 + (long)e * GKD;
+  if (anchor_verify) {
+    // ---- the committed state, then the last window's accepted records onto it
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const float4 x = warm ? *(const float4*)(sp_read + 4 * (part + 4 * m)) : make_float4(0.f, 0.f, 0.f, 0.f);
+      S[4 * m] = x.x; S[4 * m + 1] = x.y; S[4 * m + 2] = x.z; S[4 * m + 3] = x.w;
+    }
+    int nrep = 0;
+    if (warm && blk && blk[sl] > 0.f) nrep = na < g.tmax ? na : g.tmax;
+    for (int r = 0; r < nrep; ++r) {
+      const float* rec = blk + RAD_GDP_ANCHOR_REC0 + (long)r * g.fstr;
+      const float* grp = rec + sl * g.gstr;
+      if (tid < n * (GKD / 4))
+        *(float4*)&kn[0][4 * tid] = *(const float4*)(grp + RAD_GDP_ANCHOR_HDR + 4 * tid);
+      if (tid <= n) rh[tid] = grp[tid];
+      float vv[GMAXN];
+#pragma unroll
+      for (int j = 0; j < GMAXN; ++j) vv[j] = j < n ? rec[g.groups * g.gstr + j * g.V + e] : 0.f;
+      __syncthreads();
+      const float alpha = rh[0];
+#pragma unroll
+      for (int d = 0; d < 32; ++d) S[d] *= alpha;
+      for (int j = 0; j < n; ++j) gdp_step(S, kn[j], rh[1 + j], vv[j], part);
+      __syncthreads();               // kn and rh are the next record's; and every record read
+    }                                // precedes the token loop's first record write
+    if (nrep > 0 || !warm) store_row(sp_read, S, part);
+  }
   for (int t = b0; t < e0; ++t) {
     // The row's own scalars first, so their latency hides behind the normalisation.
     float vv[GMAXN], bl[GMAXN];
@@ -153,11 +238,10 @@ __global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
         kq[zz] = *(const uint2*)(src + lane * 4);
       }
     }
-    if (t == b0) {
-      const float* sp = g.state + read * g.ss0 + (long)h * g.ss1 + (long)e * GKD;
+    if (t == b0 && !anchor_verify) {
 #pragma unroll
       for (int m = 0; m < 8; ++m) {
-        const float4 x = warm ? *(const float4*)(sp + 4 * (part + 4 * m)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float4 x = warm ? *(const float4*)(sp_read + 4 * (part + 4 * m)) : make_float4(0.f, 0.f, 0.f, 0.f);
         S[4 * m] = x.x; S[4 * m + 1] = x.y; S[4 * m + 2] = x.z; S[4 * m + 3] = x.w;
       }
     }
@@ -178,34 +262,24 @@ __global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
     const float alpha = expf(-expf(alog) * softplus20(ax + dtb));
 #pragma unroll
     for (int d = 0; d < 32; ++d) S[d] *= alpha;
-    for (int j = 0; j < n; ++j) {
-      float4 kk[8];
+    // ---- anchor verify: the row's record (this group's copy of the keys and scalars, and this
+    // slice's rows of v), from exactly the values the steps below consume
+    const int row = t - b0;
+    if (anchor_verify && blk && row < g.tmax) {
+      float* rec = blk + RAD_GDP_ANCHOR_REC0 + (long)row * g.fstr;
+      float* grp = rec + sl * g.gstr;
+      if (tid < n * (GKD / 4))
+        *(float4*)(grp + RAD_GDP_ANCHOR_HDR + 4 * tid) = *(const float4*)&kn[0][4 * tid];
+      if (tid == 0) grp[0] = alpha;
 #pragma unroll
-      for (int m = 0; m < 8; ++m) kk[m] = *(const float4*)&kn[j][4 * (part + 4 * m)];
-      float p0 = 0.f, p1 = 0.f;
+      for (int j = 0; j < GMAXN; ++j)
+        if (j < n && tid == 1 + j) grp[1 + j] = sigmoidf_(bl[j]);
+      if (part == 0)
 #pragma unroll
-      for (int m = 0; m < 8; m += 2) {
-        p0 = __builtin_fmaf(S[4 * m], kk[m].x, p0);
-        p0 = __builtin_fmaf(S[4 * m + 1], kk[m].y, p0);
-        p0 = __builtin_fmaf(S[4 * m + 2], kk[m].z, p0);
-        p0 = __builtin_fmaf(S[4 * m + 3], kk[m].w, p0);
-        p1 = __builtin_fmaf(S[4 * m + 4], kk[m + 1].x, p1);
-        p1 = __builtin_fmaf(S[4 * m + 5], kk[m + 1].y, p1);
-        p1 = __builtin_fmaf(S[4 * m + 6], kk[m + 1].z, p1);
-        p1 = __builtin_fmaf(S[4 * m + 7], kk[m + 1].w, p1);
-      }
-      float pred = p0 + p1;
-      pred += __shfl_xor(pred, 1, 32);
-      pred += __shfl_xor(pred, 2, 32);
-      const float u = sigmoidf_(bl[j]) * (vv[j] - pred);
-#pragma unroll
-      for (int m = 0; m < 8; ++m) {
-        S[4 * m]     = __builtin_fmaf(u, kk[m].x, S[4 * m]);
-        S[4 * m + 1] = __builtin_fmaf(u, kk[m].y, S[4 * m + 1]);
-        S[4 * m + 2] = __builtin_fmaf(u, kk[m].z, S[4 * m + 2]);
-        S[4 * m + 3] = __builtin_fmaf(u, kk[m].w, S[4 * m + 3]);
-      }
+        for (int j = 0; j < GMAXN; ++j)
+          if (j < n) rec[g.groups * g.gstr + j * g.V + e] = vv[j];
     }
+    for (int j = 0; j < n; ++j) gdp_step(S, kn[j], sigmoidf_(bl[j]), vv[j], part);
     // ---- read once
     {
       float p0 = 0.f, p1 = 0.f;
@@ -227,20 +301,18 @@ __global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
       o += __shfl_xor(o, 2, 32);
       if (part == 0) orow[(long)t * g.op] = bf_rne(o);
     }
-    // ---- verify: every candidate's state to its own column; prefill: the last token's to col 0
+    // ---- per_candidate verify: every candidate's state to its own column; prefill (either
+    // form): the last token's to column 0. An anchor verify writes no state here.
     const int wcol = g.verify ? t - b0 : 0;
-    if ((g.verify || t + 1 == e0) && wcol < g.iw) {
+    if (!anchor_verify && (g.verify || t + 1 == e0) && wcol < g.iw) {
       const long wr = g.sidx[(long)s * g.is0 + (long)wcol * g.is1];
-      if (wr >= 0 && wr < g.slots) {
-        float* sp = g.state + wr * g.ss0 + (long)h * g.ss1 + (long)e * GKD;
-#pragma unroll
-        for (int m = 0; m < 8; ++m)
-          *(float4*)(sp + 4 * (part + 4 * m)) =
-              make_float4(S[4 * m], S[4 * m + 1], S[4 * m + 2], S[4 * m + 3]);
-      }
+      if (wr >= 0 && wr < g.slots)
+        store_row(g.state + wr * g.ss0 + (long)h * g.ss1 + (long)e * GKD, S, part);
     }
     __syncthreads();                 // the next token's keys overwrite kn
   }
+  // ---- the group's record count: the rows just recorded, or none after a prefill
+  if (g.anchor && blk && tid == 0) blk[sl] = g.verify ? (float)min(e0 - b0, g.tmax) : 0.f;
 }
 
 // =============================================================================== gdp_chunk
@@ -713,6 +785,9 @@ __global__ __launch_bounds__(256) void r4d_gdp_chunk_kernel(GdpArgs g) {
     *(float4*)sp = make_float4(St[et][0], St[et][1], St[et][2], St[et][3]);
     *(float4*)(sp + 4) = make_float4(St[et][4], St[et][5], St[et][6], St[et][7]);
   }
+  // Under `state_form` anchor the committed state is column 0's: no record is replayed after it.
+  if (g.anchor && tid == 0)
+    if (float* blk = anchor_block(g, s, h)) blk[sl] = 0.f;
 }
 
 // =============================================================================== gdp_chunk, split
@@ -1398,6 +1473,9 @@ __global__ __launch_bounds__(256) void r4d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
     *(float4*)sp = make_float4(St[et][0], St[et][1], St[et][2], St[et][3]);
     *(float4*)(sp + 4) = make_float4(St[et][4], St[et][5], St[et][6], St[et][7]);
   }
+  // Under `state_form` anchor the committed state is column 0's: no record is replayed after it.
+  if (g.anchor && tid == 0)
+    if (float* blk = anchor_block(g, s, h)) blk[sl] = 0.f;
 }
 
 // =============================================================================== the shim
@@ -1512,6 +1590,20 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
   g.acc = acc ? (const int*)acc->data : nullptr;
   g.init = init ? (const int*)init->data : nullptr;
   g.H = (int)H; g.V = (int)V; g.n = (int)n; g.N = N;
+  {
+    const char* form = r4d_gets(a, "state_form");
+    if (form && !std::strcmp(form, "anchor")) g.anchor = 1;
+    else if (form && std::strcmp(form, "per_candidate")) return R4D_NO(RAD_E_INVAL);
+  }
+  if (g.anchor) {
+    /* Two slots a sequence at least (the anchor, then the scratch at width / 2), and a record
+     * layout whose 16-byte runs stay aligned in the block (abi/rad_gdp_anchor.h). */
+    g.groups = (int)rad_gdp_anchor_groups(V);
+    g.gstr = (int)rad_gdp_anchor_gstr(K, n);
+    g.fstr = (int)rad_gdp_anchor_fstr(K, V, n);
+    g.tmax = (int)rad_gdp_anchor_tmax(K, V, n);
+    if (g.iw < 2 || g.tmax < 1 || g.groups != V / GVS || g.fstr % 4) return R4D_NO(RAD_E_SHAPE);
+  }
 
   const dim3 grid((unsigned)(V / GVS), (unsigned)H, (unsigned)N);
   if (chunk) {

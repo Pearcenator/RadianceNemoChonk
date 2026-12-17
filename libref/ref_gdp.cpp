@@ -53,14 +53,21 @@
  * [q|k|v] output, or a fused [decay|beta] projection -- with its own row stride. Inside a row the
  * elements must be dense at the last stride.
  *
- * The state contract is kda_update's and ssd_update's per-candidate form: `prefill` reads and
- * writes column 0 of state_idx, committing only the sequence's final state; gdp_update's `verify`
- * reads column num_accepted - 1 and writes every candidate token's state to its own column. A
- * negative read slot gives zero output and writes nothing; `has_init` 0 starts from zero.
+ * The state contract is kda_update's and ssd_update's, by `state_form`. per_candidate (the
+ * default): `prefill` reads and writes column 0 of state_idx, committing only the sequence's final
+ * state; gdp_update's `verify` reads column num_accepted - 1 and writes every candidate token's
+ * state to its own column. anchor (abi/rad_gdp_anchor.h): column 0 is the one committed state and
+ * column width / 2 a scratch slot of replay records; `verify` replays the first num_accepted
+ * records of the last window onto the anchor, publishes it at column 0, then runs its rows from
+ * there, writing each row's record and the count instead of a state; a prefill (either op)
+ * commits column 0 and clears the count. A negative read slot gives zero output and writes
+ * nothing; `has_init` 0 starts from zero.
  */
 #include "ref_common.h"
 #include "ref_ops.h"
+#include "rad_gdp_anchor.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -96,6 +103,9 @@ bool rows_of_width(const RadTensor& t, int64_t T, int64_t width, Rows* out) {
 /* What both ops read, checked once. */
 struct Gdp {
     int64_t H = 0, K = 0, V = 0, n = 0, T = 0, N = 0, width = 0, slots = 0;
+    bool anchor = false;
+    /* The anchor form's record layout (abi/rad_gdp_anchor.h). */
+    int64_t groups = 0, gstr = 0, fstr = 0, tmax = 0;
     float scale = 1, eps = 1e-6f;
     Rows q, k, v, a, b, o;
     const RadTensor *alog = nullptr, *dtb = nullptr, *state = nullptr, *idx = nullptr,
@@ -146,6 +156,9 @@ struct Gdp {
     void load_v(int64_t t, int64_t h, int64_t j, float* dst) const {
         for (int64_t e = 0; e < V; ++e) dst[e] = ldt(v.t, v.at(t, (h * n + j) * V + e));
     }
+    /* Under `anchor`: the scratch slot (column width / 2) and element i of head h's block in it. */
+    int64_t scratch(int64_t s) const { return slot(s, width / 2); }
+    int64_t fat(int64_t scr, int64_t h, int64_t i) const { return soff(scr, h, i / K, i % K); }
 };
 
 /* Operands: q k v a b A_log dt_bias state state_idx cu [num_accepted] [has_init] o. The chunked
@@ -197,16 +210,45 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
         return RAD_E_SHAPE;
     g->width = idx.shape[1];
     g->slots = st.shape[0];
+    const char* form = p_str(a, "state_form", "per_candidate");
+    g->anchor = !std::strcmp(form, "anchor");
+    if (!g->anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
+    if (g->anchor) {
+        g->groups = rad_gdp_anchor_groups(V);
+        g->gstr = rad_gdp_anchor_gstr(K, n);
+        g->fstr = rad_gdp_anchor_fstr(K, V, n);
+        g->tmax = rad_gdp_anchor_tmax(K, V, n);
+        if (g->tmax < 1 || g->width < 2) return RAD_E_SHAPE;
+    }
     /* Every address before any write, so a malformed batch leaves no half-committed state. */
+    const int64_t most = g->anchor ? g->tmax : g->width;
     for (int64_t s = 0; s < g->N; ++s) {
         const int64_t b0 = g->begin(s), e0 = g->end(s), na = g->na(s);
-        if (b0 < 0 || e0 < b0 || e0 > T || na < 1 || na > g->width ||
-            (verify && e0 - b0 > g->width))
+        if (b0 < 0 || e0 < b0 || e0 > T || na < 1 || na > most || (verify && e0 - b0 > most))
             return RAD_E_SHAPE;
         for (int64_t j = 0; j < g->width; ++j)
             if (g->slot(s, j) >= g->slots) return RAD_E_SHAPE;
+        if (!g->anchor) continue;
+        const int64_t read = g->slot(s, 0), scr = g->scratch(s);
+        if (read >= 0 && (scr < 0 || scr == read)) return RAD_E_SHAPE;
+        /* A verify replays the last window's accepted prefix: each group's count must be a whole
+         * number of records the block holds, and cover num_accepted when it is not zero. */
+        if (verify && read >= 0 && g->warm(s))
+            for (int64_t h = 0; h < H; ++h)
+                for (int64_t gi = 0; gi < g->groups; ++gi) {
+                    const float c = ldt(g->state, g->fat(scr, h, gi));
+                    if (!std::isfinite(c) || c < 0 || c > (float)g->tmax || c != std::floor(c) ||
+                        (c > 0 && na > c))
+                        return RAD_E_SHAPE;
+                }
     }
     return RAD_OK;
+}
+
+/* Under `anchor`, head h's record count in the scratch slot, every group's copy. */
+void set_count(const Gdp& g, int64_t scr, int64_t h, float c) {
+    if (scr < 0) return;
+    for (int64_t gi = 0; gi < g.groups; ++gi) stt(g.state, g.fat(scr, h, gi), c);
 }
 
 void zero_rows(const Gdp& g, int64_t h, int64_t b0, int64_t e0) {
@@ -229,7 +271,7 @@ int ref_gdp_update(const RadArgs* a, RadStream) {
         const int64_t s = sh / H, h = sh % H;
         const int64_t b0 = g.begin(s), e0 = g.end(s);
         if (b0 == e0) continue;
-        const int64_t read = g.slot(s, verify ? g.na(s) - 1 : 0);
+        const int64_t read = g.slot(s, verify && !g.anchor ? g.na(s) - 1 : 0);
         if (read < 0) {
             zero_rows(g, h, b0, e0);
             continue;
@@ -240,20 +282,64 @@ int ref_gdp_update(const RadArgs* a, RadStream) {
         for (int64_t e = 0; e < V; ++e)
             for (int64_t d = 0; d < K; ++d)
                 S[e * K + d] = warm ? ldt(g.state, g.soff(read, h, e, d)) : 0.0f;
+        /* One Householder step over the rows [e_lo, e_hi): S += beta (v - S k^) k^T. Shared by
+         * the token loop and the anchor replay, so a replayed token is the step that ran it. */
+        auto delta = [&](const float* key, float bt, const float* val, int64_t e_lo, int64_t e_hi) {
+            for (int64_t e = e_lo; e < e_hi; ++e) {
+                float* row = S + e * K;
+                float pred = 0;
+                for (int64_t d = 0; d < K; ++d) pred += row[d] * key[d];
+                const float u = bt * (val[e] - pred);
+                for (int64_t d = 0; d < K; ++d) row[d] += u * key[d];
+            }
+        };
+        const int64_t scr = g.anchor ? g.scratch(s) : -1;
+        if (g.anchor && verify) {
+            /* The last window's accepted prefix onto the committed state, each 32-row group from
+             * its own copy of the record (abi/rad_gdp_anchor.h), then published at column 0. */
+            const int64_t replay = warm ? (int64_t)ldt(g.state, g.fat(scr, h, 0)) : 0;
+            for (int64_t r = 0; r < (replay ? g.na(s) : 0); ++r) {
+                const int64_t f = RAD_GDP_ANCHOR_REC0 + r * g.fstr;
+                for (int64_t gi = 0; gi < g.groups; ++gi) {
+                    const int64_t gb = f + gi * g.gstr, e_lo = 32 * gi;
+                    const int64_t e_hi = std::min<int64_t>(V, e_lo + 32);
+                    const float alpha = ldt(g.state, g.fat(scr, h, gb));
+                    for (int64_t i = e_lo * K; i < e_hi * K; ++i) S[i] *= alpha;
+                    for (int64_t j = 0; j < n; ++j) {
+                        for (int64_t d = 0; d < K; ++d)
+                            kn[d] = ldt(g.state, g.fat(scr, h, gb + RAD_GDP_ANCHOR_HDR + j * K + d));
+                        for (int64_t e = e_lo; e < e_hi; ++e)
+                            vv[e] = ldt(g.state, g.fat(scr, h, f + g.groups * g.gstr + j * V + e));
+                        delta(kn, ldt(g.state, g.fat(scr, h, gb + 1 + j)), vv, e_lo, e_hi);
+                    }
+                }
+            }
+            for (int64_t e = 0; e < V; ++e)
+                for (int64_t d = 0; d < K; ++d) stt(g.state, g.soff(read, h, e, d), S[e * K + d]);
+        }
         for (int64_t t = b0; t < e0; ++t) {
             const float alpha = ref_exp(g.decay(t, h));
             for (int64_t i = 0; i < V * K; ++i) S[i] *= alpha;
+            const int64_t f = RAD_GDP_ANCHOR_REC0 + (t - b0) * g.fstr;
+            const bool record = g.anchor && verify;
+            if (record)
+                for (int64_t gi = 0; gi < g.groups; ++gi)
+                    stt(g.state, g.fat(scr, h, f + gi * g.gstr), alpha);
             for (int64_t j = 0; j < n; ++j) {
                 g.load_k(t, h, j, kn);
                 g.load_v(t, h, j, vv);
                 const float bt = g.beta(t, h, j);
-                for (int64_t e = 0; e < V; ++e) {
-                    float* row = S + e * K;
-                    float pred = 0;
-                    for (int64_t d = 0; d < K; ++d) pred += row[d] * kn[d];
-                    const float u = bt * (vv[e] - pred);
-                    for (int64_t d = 0; d < K; ++d) row[d] += u * kn[d];
+                if (record) {
+                    for (int64_t gi = 0; gi < g.groups; ++gi) {
+                        const int64_t gb = f + gi * g.gstr;
+                        stt(g.state, g.fat(scr, h, gb + 1 + j), bt);
+                        for (int64_t d = 0; d < K; ++d)
+                            stt(g.state, g.fat(scr, h, gb + RAD_GDP_ANCHOR_HDR + j * K + d), kn[d]);
+                    }
+                    for (int64_t e = 0; e < V; ++e)
+                        stt(g.state, g.fat(scr, h, f + g.groups * g.gstr + j * V + e), vv[e]);
                 }
+                delta(kn, bt, vv, 0, V);
             }
             g.load_q(t, h, qn);
             for (int64_t e = 0; e < V; ++e) {
@@ -262,7 +348,7 @@ int ref_gdp_update(const RadArgs* a, RadStream) {
                 for (int64_t d = 0; d < K; ++d) acc += row[d] * qn[d];
                 stt(g.o.t, g.o.at(t, h * V + e), acc);
             }
-            if (verify || t + 1 == e0) {
+            if ((verify && !g.anchor) || (!verify && t + 1 == e0)) {
                 const int64_t write = g.slot(s, verify ? t - b0 : 0);
                 if (write >= 0)
                     for (int64_t e = 0; e < V; ++e)
@@ -270,6 +356,7 @@ int ref_gdp_update(const RadArgs* a, RadStream) {
                             stt(g.state, g.soff(write, h, e, d), S[e * K + d]);
             }
         }
+        if (g.anchor) set_count(g, scr, h, verify ? (float)(e0 - b0) : 0.0f);
     }
     return RAD_OK;
 }
@@ -364,6 +451,7 @@ int ref_gdp_chunk(const RadArgs* a, RadStream) {
         }
         for (int64_t e = 0; e < V; ++e)
             for (int64_t d = 0; d < K; ++d) stt(g.state, g.soff(slot, h, e, d), S[e * K + d]);
+        if (g.anchor) set_count(g, g.scratch(s), h, 0.0f);
     }
     return RAD_OK;
 }

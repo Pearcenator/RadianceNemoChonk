@@ -49,25 +49,20 @@
  *              (the last 3 raw, pre-conv inputs, §3; 99 KiB a layer a sequence at TP1)
  *
  * A step is sorted decode-first (batch_split): decode sequences run `ple_conv` with num_accepted
- * and gdp_update in `verify` mode (one candidate a row: state_idx column num_accepted - 1 read,
- * each row's state written to its own column), prefill sequences run `ple_conv` with has_init
+ * and gdp_update in `verify` mode (per_candidate: state_idx column num_accepted - 1 read, each
+ * row's state written to its own column; anchor: see below), prefill sequences run `ple_conv` with has_init
  * (ctx_lens) and gdp_chunk, which commits only the final state. Both start from zeros at context 0.
  *
- * Speculative decoding is NOT served. gdp_update's verify keeps one complete candidate state a
- * window row (per_candidate: row t writes state_idx column t, the next step reads column
- * num_accepted - 1), which needs 1 + max_spec distinct slots a sequence. Under n_spec > 0 the core
- * gives a RAD_KV_LINEAR group two (the committed state and the anchor form's replay records,
- * core/mem/kv.cpp KVGroupPlan::state_copies) and a state_idx row of six columns, 0-2 naming the
- * first slot and 3-5 the second, so candidates overwrite each other and a rejection resumes from
- * the wrong state. Measured on the host (libref, the native container cut to its first 1 / 3 / 4
- * blocks, --spec-ngram 3 with --debug-draft-oracle): greedy text leaves the plain run's at token
- * 3 / 16 / 16, 1 / 8 / 8 of ~170 oracle drafts accepted. Serving it needs an anchor-form
- * gdp_update (one committed state and per-token replay records, as kda_update's `anchor`).
- *
- * A declare at max_spec > 0 still succeeds, so rad-convert's default (--max-spec 4) writes the MTP
- * head and the head's graph is lint-stepped; step() refuses any decode sequence with more than one
- * row (a verify window), and the plugin refuses what it can tell is a speculative serve
- * (mistrallarge5.cpp declare()).
+ * Speculative decoding (the MTP head, --spec-ngram) keeps the state in the `anchor` form
+ * (abi/rad_gdp_anchor.h), kda_update's and the gated delta net's: under n_spec > 0 the core gives
+ * a RAD_KV_LINEAR group two slots a sequence (core/mem/kv.cpp KVGroupPlan::state_copies) and a
+ * state_idx row of six columns, 0-2 naming the committed state and 3-5 the scratch slot. A verify
+ * window replays the last window's accepted rows from their records onto column 0, then runs its
+ * own rows, recording each; a prefill (gdp_chunk) commits column 0 and clears the record count.
+ * The per-candidate form would need 1 + max_spec distinct slots a sequence, which the core does
+ * not give: with it, candidates overwrote each other and a rejection resumed from the wrong
+ * state. A verify window is at most rad_gdp_anchor_tmax rows (8 at NemoChonk's head), checked at
+ * declare. The conv window rolls as gdn_conv_update's (ple_conv's `num_accepted`).
  *
  * Tensor parallelism: whole heads a rank (24 = 12 x 2 = 6 x 4); uneven splits are refused.
  */
@@ -75,6 +70,7 @@
 #define RAD_BLOCK_GDP_H
 
 #include <arch/rad_linear.h>
+#include "rad_gdp_anchor.h"
 
 #include <cmath>
 #include <cstdio>
@@ -245,13 +241,25 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                            RAD_WEIGHTS(w_conv)),
                  { w.in }, { w.qkv });
 
+    /* The state form (see the header): anchor when the deployment speculates. A verify window
+     * (1 + max_spec rows) and an accepted prefix must fit the scratch block's records. */
+    const char* form = g.max_spec > 0 ? "anchor" : "per_candidate";
+    if (g.max_spec > 0 && g.max_spec + 1 > rad_gdp_anchor_tmax(cfg.head_k, cfg.head_v, n)) {
+        fprintf(stderr, "radiance: gdp: a verify window of %lld rows does not fit the anchor "
+                        "form's %lld records a head (head_k %lld, head_v %lld, %lld steps)\n",
+                (long long)(g.max_spec + 1),
+                (long long)rad_gdp_anchor_tmax(cfg.head_k, cfg.head_v, n),
+                (long long)cfg.head_k, (long long)cfg.head_v, (long long)n);
+        return RAD_E_UNSUPPORTED;
+    }
     const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* §4: 128^-0.5 on q^ */
     op_update = rw(b, RAD_OP(b, "gdp_update",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
                                         RAD_INT("head_k", cfg.head_k),
                                         RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
                                         RAD_F64("scale", scale), RAD_F64("l2_eps", cfg.l2_eps),
-                                        RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16")),
+                                        RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
+                                        RAD_STR("state_form", form)),
                              RAD_WEIGHTS(w_a_log, w_dt_bias)),
                    { w.qkv, w.ab }, { w.core });
     op_chunk = rw(b, RAD_OP(b, "gdp_chunk",
@@ -259,7 +267,8 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                        RAD_INT("head_k", cfg.head_k),
                                        RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
                                        RAD_INT("chunk", cfg.chunk), RAD_F64("scale", scale),
-                                       RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("dtype", "bf16")),
+                                       RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("dtype", "bf16"),
+                                       RAD_STR("state_form", form)),
                             RAD_WEIGHTS(w_a_log, w_dt_bias)),
                   { w.qkv, w.ab }, { w.core });
 
@@ -314,12 +323,6 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
-    if (DT > D) {   /* a decode sequence with drafts to verify: not served (see the header) */
-        rad_step_fail(c, "mistrallarge5 GDP: speculative verify is not served (gdp_update keeps a "
-                         "state a candidate, and the core gives a recurrent group two a sequence); "
-                         "serve with num-speculative-tokens: 0");
-        return;
-    }
     for (int verify = 1; verify >= 0; --verify) {
         const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
         if (!seqs) continue;

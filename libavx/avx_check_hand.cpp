@@ -705,6 +705,40 @@ void shape_cases(std::vector<Hand>& hs) {
                     .pi("head_dim", P).pi("d_state", N).pi("groups", 1).ps("mode", mode)
                     .ps("dtype", "bf16").ps("state_form", "anchor");
             }
+    /* NemoChonk's gated DeltaProduct under the same two-copy state (abi/rad_gdp_anchor.h): at
+     * head_k 64, head_v 32, three steps a record is one group's (alpha, three betas, pad, three
+     * keys) then three value rows, 296 floats after the 4-float count; three records stand. */
+    for (const char* mode : { "prefill", "verify" })
+        for (int accepted : { 1, 2, 3 })
+            for (int cold : { 0, 1 }) {
+                constexpr int64_t K = 64, V = 32, NH = 3, F = 296;
+                add(hs, "GDP anchor accepted-prefix replay", "gdp_update", 0.01)
+                    .df(RAD_BF16, { 2, 1, K }, 231, 0.25f).df(RAD_BF16, { 2, 1, NH, K }, 232, 0.25f)
+                    .df(RAD_BF16, { 2, 1, NH, V }, 233, 0.25f).df(RAD_BF16, { 2, 1 }, 234, 0.25f)
+                    .df(RAD_BF16, { 2, 1, NH }, 235, 0.25f).fc(RAD_F32, { 1 }, -1.0f)
+                    .fc(RAD_F32, { 1 }, 0.5f)
+                    .dense(RAD_F32, { 2, 1, V, K }, [](int64_t i) { if (i < V * K) return 0.125f; i -= V * K; if (!i) return 3.0f; if (i < 4 || i >= 4 + 3 * F) return 0.0f; const int64_t at = (i - 4) % F; return at == 0 ? 0.75f : at <= NH ? 0.5f : at < 8 ? 0.0f : at < 8 + NH * K ? 0.125f : 0.01f; }, true)
+                    .dense(RAD_I32, { 1, 6 }, [](int64_t i) { return i < 3 ? 0.0f : 1.0f; })
+                    .idx({ 0, 2 }).idx({ accepted }).idx({ cold ? 0 : 1 })
+                    .df(RAD_BF16, { 2, 1, V }, 236, true).pi("M", 2).pi("heads", 1).pi("head_k", K)
+                    .pi("head_v", V).pi("householder", NH).pf("scale", 0.125).pf("l2_eps", 1e-6)
+                    .ps("mode", mode).ps("dtype", "bf16").ps("state_form", "anchor");
+            }
+    for (int chunk : { 64, 3 })
+        for (int cold : { 0, 1 }) {
+            constexpr int64_t K = 64, V = 32, NH = 3;
+            add(hs, "GDP anchor chunk clears the count", "gdp_chunk", 0.01)
+                .df(RAD_BF16, { 9, 1, K }, 241, 0.25f).df(RAD_BF16, { 9, 1, NH, K }, 242, 0.25f)
+                .df(RAD_BF16, { 9, 1, NH, V }, 243, 0.25f).df(RAD_BF16, { 9, 1 }, 244, 0.25f)
+                .df(RAD_BF16, { 9, 1, NH }, 245, 0.25f).fc(RAD_F32, { 1 }, -1.0f)
+                .fc(RAD_F32, { 1 }, 0.5f)
+                .dense(RAD_F32, { 2, 1, V, K }, [](int64_t i) { return i == V * K ? 3.0f : 0.125f; }, true)
+                .dense(RAD_I32, { 1, 6 }, [](int64_t i) { return i < 3 ? 0.0f : 1.0f; })
+                .idx({ 0, 9 }).idx({ cold ? 0 : 1 })
+                .df(RAD_BF16, { 9, 1, V }, 246, true).pi("M", 9).pi("heads", 1).pi("head_k", K)
+                .pi("head_v", V).pi("householder", NH).pi("chunk", chunk).pf("scale", 0.125)
+                .pf("l2_eps", 1e-6).ps("dtype", "bf16").ps("state_form", "anchor");
+        }
     for (const char* mode : { "absorb", "expand" }) {
         const bool absorb = !std::strcmp(mode, "absorb");
         const int64_t in = absorb ? 17 : 31, out = absorb ? 31 : 17;

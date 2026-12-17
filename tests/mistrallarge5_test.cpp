@@ -314,8 +314,8 @@ TEST(mistrallarge5_serves_an_iq8r_trunk) {
             auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, world);
             CHECK_PASSES(b, v);
             if (spec) {
-                /* The trunk as a 4-row prefill chunk a sequence: a verify window is refused
-                 * (mistrallarge5_refuses_a_speculative_verify). */
+                /* The trunk as a 4-row prefill chunk a sequence (the verify form:
+                 * mistrallarge5_steps_a_speculative_verify_in_the_anchor_form). */
                 auto ver = kit(b, {}, std::vector<int>(2, 4), 40);
                 auto his = history_pass(b, *ver);
                 auto r2 = round_pass(b, 2, 2);
@@ -473,10 +473,16 @@ TEST(mistrallarge5_probe_opts_into_shape_probes) {
     RadArchProbe pr{};
     REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pr), RAD_OK);
     CHECK_EQ(pr.shape_probe_ok, 1);
-    /* The metadata states the head, but speculation is not served (rad_block_gdp.h): no depth,
-     * so num-speculative-tokens `auto` resolves to 0. */
-    CHECK_EQ(pr.draft_depth, 0);
+    /* The metadata states the head (mtp.n_layers 1, mtp.depth 3): num-speculative-tokens `auto`
+     * resolves to its depth, and a serial head serves any other (not fixed). */
+    CHECK_EQ(pr.draft_depth, 3);
     CHECK_EQ(pr.draft_depth_fixed, 0);
+    /* No head, no depth. */
+    Chonk g;
+    g.kv.set("mtp.n_layers", "0");
+    RadArchProbe p0{};
+    REQUIRE_EQ(mistrallarge5::probe(g.meta(), &p0), RAD_OK);
+    CHECK_EQ(p0.draft_depth, 0);
 }
 
 /* The MTP head at one, two and four ranks: a serial drafter of depth 3 around one more SDSA and
@@ -599,35 +605,66 @@ TEST(mistrallarge5_refuses_speculation_without_the_head_the_container_lacks) {
              (int)RAD_E_UNSUPPORTED);
 }
 
-/* --spec-ngram: only ever a serve, and the GDP verify cannot roll back yet: refused. */
-TEST(mistrallarge5_refuses_prompt_lookup) {
+/* The GDP layers' state form, by declare: `anchor` on both recurrence ops when the deployment
+ * speculates (rad_block_gdp.h), `per_candidate` when it does not. */
+std::vector<std::string> gdp_forms(const RadBuilder& b) {
+    std::vector<std::string> forms;
+    for (const RecOp& o : b.ops)
+        if (o.op == "gdp_update" || o.op == "gdp_chunk") {
+            std::string f = "(absent)";
+            for (const RecParam& p : o.p)
+                if (p.key == "state_form") f = p.sval;
+            forms.push_back(f);
+        }
+    return forms;
+}
+
+/* --spec-ngram (prompt lookup, no draft head): served, the GDP trunk in the anchor form. */
+TEST(mistrallarge5_serves_prompt_lookup_in_the_anchor_form) {
     Chonk f;
     RadBuilder b;
     native_encs(b);
     RadBuildCtx ctx = build_ctx(0, 1);
     ctx.max_spec = 3;
     ctx.draft_head_off = 1;
-    CHECK_EQ(stderr_of_rc([&] { return mistrallarge5::declare(&b, f.meta(), &ctx); }),
-             (int)RAD_E_UNSUPPORTED);
+    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    CHECK(!mistrallarge5::models[0]->have_mtp);
+    const std::vector<std::string> forms = gdp_forms(b);
+    CHECK(!forms.empty());
+    for (const std::string& x : forms) CHECK_EQ(x, std::string("anchor"));
 }
 
-/* A declare at max_spec > 0 succeeds (rad-convert writes the head there), and the first verify
- * window -- a decode sequence of 1 + drafts rows -- is refused at the GDP layer, while a decode
- * step of one row a sequence still runs. */
-TEST(mistrallarge5_refuses_a_speculative_verify) {
+/* Under speculation every GDP layer keeps its state in the anchor form, and a verify step -- decode
+ * sequences of 1 + drafts rows beside a prefill -- steps lint-clean at one, two and four ranks; at
+ * num-speculative-tokens 0 the form is per_candidate. A window deeper than the anchor block's
+ * records (9 rows at NemoChonk's head) is refused at declare. */
+TEST(mistrallarge5_steps_a_speculative_verify_in_the_anchor_form) {
     Chonk f;
+    for (int spec : { 0, 3, 7 })
+        for (int world : { 1, 2, 4 })
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                native_encs(b);
+                RadBuildCtx ctx = build_ctx(rank, world);
+                ctx.max_spec = spec;
+                REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+                const std::vector<std::string> forms = gdp_forms(b);
+                CHECK(!forms.empty());
+                for (const std::string& x : forms)
+                    CHECK_EQ(x, std::string(spec ? "anchor" : "per_candidate"));
+                if (!spec) continue;
+                auto ver = kit(b, { spec + 1, 2, 1 }, { 5 });
+                auto v = run_passes(b, mistrallarge5::step, { ver.get() }, rank, world);
+                REQUIRE(v.size() == 1);
+                CHECK(v[0]->step_fail.empty());
+                CHECK_PASSES(b, v);
+            }
     RadBuilder b;
     native_encs(b);
     RadBuildCtx ctx = build_ctx(0, 1);
-    ctx.max_spec = 3;
-    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
-    auto ver = kit(b, std::vector<int>(3, 4), {});
-    auto v = run_passes(b, mistrallarge5::step, { ver.get() }, 0, 1);
-    REQUIRE(v.size() == 1);
-    CHECK(v[0]->step_fail.find("speculative verify is not served") != std::string::npos);
-    auto one = kit(b, std::vector<int>(3, 1), {});
-    auto w = run_passes(b, mistrallarge5::step, { one.get() }, 0, 1);
-    CHECK_PASSES(b, w);
+    ctx.max_spec = 8;
+    CHECK_EQ(stderr_of_rc([&] { return mistrallarge5::declare(&b, f.meta(), &ctx); }),
+             (int)RAD_E_UNSUPPORTED);
 }
 
 RAD_TEST_MAIN()

@@ -17,6 +17,7 @@
 #include "rad_plugin.h"
 #include "device_test_util.h"
 #include "plugin_loader.h"
+#include "rad_gdp_anchor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -103,6 +104,7 @@ struct Case {
     bool edges = true;          /* zero keys, softplus past 20, saturated betas */
     int chunk_param = 64;
     bool perf = false;          /* a timing row, not a correctness one */
+    const char* form = nullptr; /* state_form, when stated */
 };
 
 struct Data {
@@ -192,6 +194,7 @@ int launch_gdp(const Case& c, const Data& d, const Bufs& b, Fn fn, RadStream str
     P.f("scale", 1.0 / std::sqrt((double)K)); P.f("l2_eps", 1e-6);
     if (!c.chunk) P.s("mode", "verify");
     P.s("dtype", "bf16");
+    if (c.form) P.s("state_form", c.form);
     RadArgs a{};
     a.t = t.data(); a.n_t = (int)t.size(); a.p = P.p.data(); a.n_p = (int)P.p.size();
     a.scratch = scratch; a.scratch_bytes = scratch_bytes;
@@ -225,7 +228,7 @@ struct Scratch {
 };
 
 /* gdp_update in prefill mode: the same operands, mode "prefill". */
-int launch_gdp_prefill(const Case& c, const Data& d, const Bufs& b, Fn fn) {
+int launch_gdp_prefill(const Case& c, const Data& d, const Bufs& b, Fn fn, const char* form = nullptr) {
     const int H = c.H, V = c.V, n = c.n, T = d.T;
     const uint16_t* base = (const uint16_t*)b.qkv;
     const uint16_t* abb = (const uint16_t*)b.ab;
@@ -243,6 +246,7 @@ int launch_gdp_prefill(const Case& c, const Data& d, const Bufs& b, Fn fn) {
     P.i("M", T); P.i("heads", H); P.i("head_k", K); P.i("head_v", V); P.i("householder", n);
     P.f("scale", 1.0 / std::sqrt((double)K)); P.f("l2_eps", 1e-6);
     P.s("mode", "prefill"); P.s("dtype", "bf16");
+    if (form) P.s("state_form", form);
     RadArgs a{};
     a.t = t; a.n_t = 13; a.p = P.p.data(); a.n_p = (int)P.p.size();
     return fn(&a, nullptr);
@@ -329,6 +333,227 @@ void check_chunk_vs_update(const Case& c, const KernelPlugin& r4d) {
     std::printf("  %-70s o rel_l2 %.2e  state rel_l2 %.2e  %s\n",
                 (std::string(c.name) + ": chunk [split] vs update prefill").c_str(), eo, es, ok ? "PASS" : "FAIL");
     if (!ok) ++g_fail;
+}
+
+
+/* ================================================================== the anchor state form
+ *
+ * A speculating deployment keeps one committed state a sequence (state_idx column 0) and a
+ * scratch slot of replay records (column width / 2 = 3 of six), abi/rad_gdp_anchor.h. A chain of
+ * verify steps, each a window of fresh rows and the previous window's num_accepted, runs three
+ * ways on the same inputs:
+ *
+ *   anchor, libr4d     the row under test
+ *   anchor, libref     the oracle's arithmetic: o and every slot (the committed state and the
+ *                      records) within the device bounds above
+ *   one token a launch libr4d's gdp_update at M = 1 from the committed state, a row at a time,
+ *                      the accepted row's state becoming the next committed one: the plain decode
+ *                      a speculating serve must reproduce. The anchor row's o and its published
+ *                      state must equal it TO THE BIT: a replayed record is the same arithmetic
+ *                      as the step that wrote it.
+ */
+struct AnchorSeq {
+    std::vector<float> committed;   /* the plain decode's state, H * V * K */
+    std::vector<std::vector<float>> cand;   /* its state after each row of the last window */
+    bool cold = false, dead = false;
+};
+
+void check_anchor_chain(const KernelPlugin& r4d, const KernelPlugin& ref, const char* name, int H,
+                        int V, int n, const std::vector<std::vector<int>>& windows,
+                        const std::vector<std::vector<int>>& accepted, std::vector<int> cold = {},
+                        int dead = -1) {
+    const RadKernelInfo* rk = ref.row("ref_gdp_update");
+    const RadKernelInfo* dk = r4d.row("gdp_update_k128_bf16");
+    if (!rk || !dk) { std::printf("  missing gdp_update rows\n"); ++g_fail; return; }
+    const int N = (int)windows[0].size(), W = 6;
+    const int64_t blk = (int64_t)H * V * K;
+    /* Two slots a sequence (anchor, scratch), shuffled, and two the batch never names. */
+    const int slots = 2 * N + 2;
+    std::vector<int32_t> perm(slots);
+    std::iota(perm.begin(), perm.end(), 0);
+    std::shuffle(perm.begin(), perm.end(), rng);
+    std::vector<int32_t> idx((size_t)N * W);
+    for (int s = 0; s < N; ++s)
+        for (int j = 0; j < W; ++j) idx[(size_t)s * W + j] = s == dead ? -1 : perm[2 * s + (j >= W / 2)];
+    std::vector<float> st0((size_t)slots * blk);
+    for (auto& x : st0) x = 0.3f * nrm();
+    /* Every scratch block starts as a prefill leaves it: count 0, garbage records behind it. */
+    const int groups = (int)rad_gdp_anchor_groups(V);
+    for (int s = 0; s < N; ++s)
+        if (s != dead)
+            for (int h = 0; h < H; ++h)
+                for (int gi = 0; gi < groups; ++gi) st0[(size_t)idx[(size_t)s * W + 3] * blk + (size_t)h * V * K + gi] = 0.f;
+    std::vector<AnchorSeq> seq(N);
+    for (int s = 0; s < N; ++s) {
+        seq[s].dead = s == dead;
+        seq[s].cold = std::find(cold.begin(), cold.end(), s) != cold.end();
+        if (seq[s].dead) continue;
+        const float* a0 = st0.data() + (size_t)idx[(size_t)s * W] * blk;
+        seq[s].committed.assign(a0, a0 + blk);
+        if (seq[s].cold) std::fill(seq[s].committed.begin(), seq[s].committed.end(), 0.f);
+    }
+    std::vector<float> rs = st0;                   /* libref's cache */
+    Device<float> dst(st0);                        /* libr4d's */
+    const RadKernelInfo* one = dk;
+    double worst_o = 0, worst_s = 0;
+    long exact_o = 0, exact_s = 0, total_o = 0;
+    bool ok = true;
+    for (size_t k = 0; k < windows.size(); ++k) {
+        Case c{ name, false, windows[k] };
+        c.H = H; c.V = V; c.n = n; c.width = W; c.form = "anchor";
+        c.accepted = accepted[k];
+        c.init.assign(N, 1);
+        if (k == 0)
+            for (int s = 0; s < N; ++s) c.init[s] = seq[s].cold ? 0 : 1;
+        Data d = make(c);
+        d.slots = slots;
+        d.idx = idx;
+        /* The plain decode's committed state for this step: the previous window's accepted row. */
+        for (int s = 0; s < N; ++s)
+            if (!seq[s].dead && k > 0) seq[s].committed = seq[s].cand[(size_t)c.accepted[s] - 1];
+        /* libref, then libr4d, on the same operands and their own caches. */
+        std::vector<uint16_t> ro = d.o;
+        Bufs hb{ d.qkv.data(), d.ab.data(), d.alog.data(), d.dtb.data(), d.idx.data(), d.cu.data(),
+                 d.acc.data(), d.init.data(), rs.data(), ro.data() };
+        const int rrc = launch_gdp(c, d, hb, rk->launch);
+        Device<uint16_t> dq(d.qkv), dab(d.ab), dout(d.o);
+        Device<float> dal(d.alog), ddt(d.dtb);
+        Device<int32_t> di(d.idx), dcu(d.cu), dacc(d.acc), dini(d.init);
+        Bufs db{ dq.p, dab.p, dal.p, ddt.p, di.p, dcu.p, dacc.p, dini.p, dst.p, dout.p };
+        const int drc = launch_gdp(c, d, db, dk->launch);
+        hipcheck(hipDeviceSynchronize(), "sync");
+        if (rrc != RAD_OK || drc != RAD_OK) {
+            std::printf("  %-70s step %zu: ref rc %d, card rc %d  FAIL\n", name, k, rrc, drc);
+            ++g_fail;
+            return;
+        }
+        const std::vector<uint16_t> go = dout.get();
+        const std::vector<float> gs = dst.get();
+        worst_o = std::max(worst_o, rel_l2_bf(ro, go, nullptr));
+        worst_s = std::max(worst_s, rel_l2_f(rs, gs, nullptr));
+        /* The plain decode, a row a launch, from each sequence's committed state. */
+        for (int s = 0; s < N; ++s) {
+            const int b0 = d.cu[s], e0 = d.cu[s + 1];
+            if (seq[s].dead) {
+                for (int t = b0; t < e0; ++t)
+                    for (int x = 0; x < H * V; ++x)
+                        if (go[(size_t)t * H * V + x] != 0) ok = false;
+                continue;
+            }
+            /* The published anchor is the committed state, to the bit. */
+            const float* pub = gs.data() + (size_t)idx[(size_t)s * W] * blk;
+            for (int64_t i = 0; i < blk; ++i) {
+                ++exact_s;
+                if (std::memcmp(&pub[i], &seq[s].committed[(size_t)i], 4)) { ok = false; --exact_s; }
+            }
+            std::vector<float> cur = seq[s].committed;
+            seq[s].cand.clear();
+            for (int t = b0; t < e0; ++t) {
+                Case oc{ "one", false, { 1 } };
+                oc.H = H; oc.V = V; oc.n = n; oc.width = 1;
+                Data od;
+                od.T = 1; od.N = 1; od.cw = d.cw; od.abw = d.abw; od.slots = 1;
+                od.qkv.assign(d.qkv.begin() + (size_t)t * d.cw, d.qkv.begin() + (size_t)(t + 1) * d.cw);
+                od.ab.assign(d.ab.begin() + (size_t)t * d.abw, d.ab.begin() + (size_t)(t + 1) * d.abw);
+                od.alog = d.alog; od.dtb = d.dtb; od.state = cur;
+                od.idx = { 0 }; od.cu = { 0, 1 }; od.acc = { 1 }; od.init = { 1 };
+                od.o.assign((size_t)H * V, 0);
+                DevData dd(od);
+                if (launch_gdp(oc, od, dd.bufs(), one->launch) != RAD_OK) ok = false;
+                hipcheck(hipDeviceSynchronize(), "sync");
+                cur = dd.state.get();
+                seq[s].cand.push_back(cur);
+                const std::vector<uint16_t> oo = dd.o.get();
+                for (int x = 0; x < H * V; ++x) {
+                    ++total_o;
+                    if (oo[(size_t)x] == go[(size_t)t * H * V + x]) ++exact_o;
+                }
+            }
+        }
+    }
+    const bool pass = ok && exact_o == total_o && worst_o < kOutTol && worst_s < kStateTol;
+    std::printf("  %-70s o vs one-token decode %ld/%ld exact, anchor bit-exact %s; vs ref o %.2e "
+                "state %.2e  %s\n", name, exact_o, total_o, ok ? "yes" : "NO", worst_o, worst_s,
+                pass ? "PASS" : "FAIL");
+    if (!pass) ++g_fail;
+}
+
+/* A prefill under the anchor form commits column 0 and clears the scratch slot's count, so the
+ * verify after it replays nothing whatever its num_accepted: gdp_chunk's and gdp_update's prefill
+ * mode, each followed by a verify with num_accepted 3 over a scratch block that held 4 records. */
+void check_anchor_prefill(const KernelPlugin& r4d, const KernelPlugin& ref) {
+    for (int via_chunk = 1; via_chunk >= 0; --via_chunk) {
+        const int H = 12, V = 64, n = 3, W = 6;
+        Case c{ via_chunk ? "anchor: gdp_chunk prefill clears the count, then a verify"
+                          : "anchor: gdp_update prefill mode clears the count, then a verify",
+                (bool)via_chunk, { 70, 33 } };
+        c.H = H; c.V = V; c.n = n; c.width = W; c.form = "anchor";
+        c.edges = true;
+        Data d = make(c);
+        /* Sequence s: anchor slot 2s, scratch 2s + 1, each scratch claiming 4 records. */
+        d.slots = 4;
+        d.idx = { 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3 };
+        const int64_t blk = (int64_t)H * V * K;
+        d.state.assign((size_t)d.slots * blk, 0.f);
+        for (auto& x : d.state) x = 0.3f * nrm();
+        for (int sc : { 1, 3 })
+            for (int h = 0; h < H; ++h)
+                for (int gi = 0; gi < 2; ++gi) d.state[(size_t)sc * blk + (size_t)h * V * K + gi] = 4.f;
+        std::vector<float> rs = d.state;
+        std::vector<uint16_t> ro = d.o;
+        Bufs hb{ d.qkv.data(), d.ab.data(), d.alog.data(), d.dtb.data(), d.idx.data(), d.cu.data(),
+                 d.acc.data(), d.init.data(), rs.data(), ro.data() };
+        const RadKernelInfo* rk = ref.row(via_chunk ? "ref_gdp_chunk" : "ref_gdp_update");
+        const RadKernelInfo* dk = r4d.row(via_chunk ? "gdp_chunk_k128_c64_bf16" : "gdp_update_k128_bf16");
+        const int r1 = via_chunk ? launch_gdp(c, d, hb, rk->launch) : launch_gdp_prefill(c, d, hb, rk->launch, "anchor");
+        DevData dd(d);
+        Scratch scr(via_chunk ? chunk_scratch_bytes(c, d, dk) : 0);
+        const int g1 = via_chunk ? launch_gdp(c, d, dd.bufs(), dk->launch, nullptr, scr.p, scr.bytes)
+                                 : launch_gdp_prefill(c, d, dd.bufs(), dk->launch, "anchor");
+        hipcheck(hipDeviceSynchronize(), "sync");
+        std::vector<float> gs = dd.state.get();
+        bool cleared = true;
+        for (int sc : { 1, 3 })
+            for (int h = 0; h < H; ++h)
+                for (int gi = 0; gi < 2; ++gi)
+                    cleared = cleared && rs[(size_t)sc * blk + (size_t)h * V * K + gi] == 0.f &&
+                              gs[(size_t)sc * blk + (size_t)h * V * K + gi] == 0.f;
+        const double ep = rel_l2_f(rs, gs, nullptr);
+        /* The verify: one row a sequence, num_accepted 3, from the committed state alone. */
+        Case v{ "verify", false, { 1, 1 } };
+        v.H = H; v.V = V; v.n = n; v.width = W; v.form = "anchor"; v.accepted = { 3, 3 };
+        Data vd = make(v);
+        vd.slots = d.slots; vd.idx = d.idx; vd.state = gs;
+        Device<float> vs(gs);
+        DevData vdd(vd);
+        const int g2 = launch_gdp(v, vd, vdd.bufs(), r4d.row("gdp_update_k128_bf16")->launch);
+        hipcheck(hipDeviceSynchronize(), "sync");
+        /* The plain decode from the committed state (column 0's slot) for each sequence. */
+        const std::vector<uint16_t> vo = vdd.o.get();
+        long same = 0;
+        for (int s = 0; s < 2; ++s) {
+            Case oc{ "one", false, { 1 } };
+            oc.H = H; oc.V = V; oc.n = n; oc.width = 1;
+            Data od;
+            od.T = 1; od.N = 1; od.cw = vd.cw; od.abw = vd.abw; od.slots = 1;
+            od.qkv.assign(vd.qkv.begin() + (size_t)s * vd.cw, vd.qkv.begin() + (size_t)(s + 1) * vd.cw);
+            od.ab.assign(vd.ab.begin() + (size_t)s * vd.abw, vd.ab.begin() + (size_t)(s + 1) * vd.abw);
+            od.alog = vd.alog; od.dtb = vd.dtb;
+            od.state.assign(gs.begin() + (size_t)(2 * s) * blk, gs.begin() + (size_t)(2 * s + 1) * blk);
+            od.idx = { 0 }; od.cu = { 0, 1 }; od.acc = { 1 }; od.init = { 1 };
+            od.o.assign((size_t)H * V, 0);
+            DevData odd(od);
+            (void)launch_gdp(oc, od, odd.bufs(), r4d.row("gdp_update_k128_bf16")->launch);
+            hipcheck(hipDeviceSynchronize(), "sync");
+            const std::vector<uint16_t> oo = odd.o.get();
+            for (int x = 0; x < H * V; ++x) same += oo[(size_t)x] == vo[(size_t)s * H * V + x];
+        }
+        const bool pass = r1 == RAD_OK && g1 == RAD_OK && g2 == RAD_OK && cleared && ep < kStateTol &&
+                          same == 2L * H * V;
+        std::printf("  %-70s count cleared %s, state vs ref %.2e, next verify = plain decode %ld/%d  %s\n",
+                    c.name, cleared ? "yes" : "NO", ep, same, 2 * H * V, pass ? "PASS" : "FAIL");
+        if (!pass) ++g_fail;
+    }
 }
 
 /* ================================================================== the rest of the mixer */
@@ -571,6 +796,30 @@ int main(int argc, char** argv) {
     { Case c{ "update: prefill mode, 2 sequences of 37 and 90 tokens", false, { 37, 90 } };
       check_case(c, r4d, ref, true); }
     { Case c{ "chunk vs update, 24 heads, 700 tokens", false, { 700 } }; check_chunk_vs_update(c, r4d); }
+
+    std::printf("\ngdp_update state_form anchor (verify chains; libr4d vs libref, and vs a one-token decode):\n");
+    /* One sequence, depth-3 windows (4 rows), every num_accepted 1..4, runs of rejections and of
+     * full acceptances. */
+    check_anchor_chain(r4d, ref, "anchor: 1 seq, 4-row windows, accepted 1,2,3,4,4,1,1,3", 24, 64, 3,
+                       { { 4 }, { 4 }, { 4 }, { 4 }, { 4 }, { 4 }, { 4 }, { 4 } },
+                       { { 1 }, { 1 }, { 2 }, { 3 }, { 4 }, { 4 }, { 1 }, { 1 } });
+    /* Ragged: every sequence its own window and acceptance a step; a cold start and a dead one. */
+    check_anchor_chain(r4d, ref, "anchor: 5 ragged seqs (TP2 heads), cold + dead, 6 steps", 12, 64, 3,
+                       { { 4, 1, 3, 2, 4 }, { 2, 4, 1, 4, 3 }, { 4, 2, 4, 1, 1 }, { 1, 1, 2, 4, 4 },
+                         { 3, 4, 4, 2, 1 }, { 4, 3, 1, 1, 2 } },
+                       { { 1, 1, 1, 1, 1 }, { 4, 1, 3, 2, 4 }, { 1, 4, 1, 3, 2 }, { 3, 2, 4, 1, 1 },
+                         { 1, 1, 2, 4, 3 }, { 3, 4, 1, 2, 1 } },
+                       { 1 }, 3);
+    /* TP4's six heads; the widest window the layout holds (8 rows at householder 3). */
+    check_anchor_chain(r4d, ref, "anchor: TP4 6 heads, windows up to 8 rows (tmax)", 6, 64, 3,
+                       { { 8, 5 }, { 8, 8 }, { 2, 8 }, { 8, 1 } },
+                       { { 1, 1 }, { 8, 2 }, { 5, 8 }, { 2, 1 } });
+    /* Other geometries the row serves: householder 2 at head_v 32 (one group), 4 at head_v 128. */
+    check_anchor_chain(r4d, ref, "anchor: householder 2, head_v 32, 4 heads", 4, 32, 2,
+                       { { 4, 3 }, { 4, 4 }, { 4, 2 } }, { { 1, 1 }, { 2, 3 }, { 4, 1 } });
+    check_anchor_chain(r4d, ref, "anchor: householder 4, head_v 128, 3 heads", 3, 128, 4,
+                       { { 4 }, { 4 }, { 4 }, { 4 } }, { { 1 }, { 3 }, { 1 }, { 4 } });
+    check_anchor_prefill(r4d, ref);
 
     std::printf("\nthe rest of the mixer (libgeneric rows the selector reaches on gfx1201) against libref:\n");
     check_mixer_ops(r4d, ref, 24);

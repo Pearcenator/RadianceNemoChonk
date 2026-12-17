@@ -28,6 +28,7 @@
 #include "rad_kv_i4r.h"
 #include "rad_yarn.h"
 #include "gdp_golden.h"
+#include "rad_gdp_anchor.h"
 #include "sdsa_golden.h"   /* tests/gen/mk_sdsa_golden.py */
 
 #include <algorithm>
@@ -1786,6 +1787,115 @@ TEST(gdp_verify_candidates_restore_the_accepted_prefix) {
     cu.n({0, 5});
     T o5(RAD_F32, {5, H, Dv});
     CHECK_EQ(verify(0, 5, o5), RAD_E_SHAPE);
+}
+
+/* state_form anchor (abi/rad_gdp_anchor.h): one committed state a sequence (column 0) and a
+ * scratch slot of replay records (column width / 2). A chain of verify windows with every
+ * num_accepted reproduces, to the bit, a plain prefill of the accepted tokens: each window's o
+ * rows are the prefill's, and the anchor each window publishes is the state the prefill commits
+ * after the accepted prefix. Geometry with room for six records (head_k 64, head_v 32, three
+ * steps). Then the refusals, and gdp_chunk clearing the count. */
+TEST(gdp_anchor_verify_replays_the_accepted_prefix) {
+    static const GdpCase c = { 20261217ull, 2, 64, 32, 3, 1, { 12 }, { 1 } };
+    static const float al[] = { 0.5f, -1.0f }, db[] = { 0.25f, -0.75f };
+    GdpIn in(c, al, db);
+    const int64_t H = c.H, Dv = c.Dv, Dk = c.Dk, per = H * Dv * Dk, n = c.n;
+    REQUIRE_EQ(rad_gdp_anchor_tmax(Dk, Dv, n), (int64_t)6);
+    auto rows = [&](const T& src, int64_t t0, int64_t m, int64_t w) {
+        T r(RAD_F32, {m, w});
+        r.t.data = (uint8_t*)src.t.data + t0 * w * 4;
+        return r;
+    };
+    const int64_t qw = H * Dk, kw = H * n * Dk, vw = H * n * Dv;
+    /* The plain prefill from the drawn state: o of all 12 tokens, and the state after m of them. */
+    std::vector<std::vector<float>> after(13);
+    T ref_o(RAD_F32, {12, H, Dv});
+    for (int64_t m = 1; m <= 12; ++m) {
+        T st(RAD_F32, {1, H, Dv, Dk}), id(RAD_I32, {1, 1}), cu(RAD_I32, {2}), o(RAD_F32, {m, H, Dv});
+        for (int64_t i = 0; i < per; ++i) st.set(i, in.state.at(i));
+        cu.n({0, (int32_t)m});
+        A x;
+        x.t(rows(in.q, 0, m, qw)).t(rows(in.k, 0, m, kw)).t(rows(in.v, 0, m, vw))
+            .t(rows(in.a, 0, m, H)).t(rows(in.b, 0, m, H * n)).t(in.alog).t(in.dtb).t(st)
+            .t(id).t(cu).tnull().tnull().t(m == 12 ? ref_o : o)
+            .i("M", m).i("heads", H).i("head_k", Dk).i("head_v", Dv).i("householder", n)
+            .d("scale", 1.0 / std::sqrt((double)Dk)).d("l2_eps", 1e-6).s("mode", "prefill")
+            .s("dtype", "f32");
+        REQUIRE_EQ(run("gdp_update", x), RAD_OK);
+        after[(size_t)m].assign((const float*)st.mem.data(), (const float*)st.mem.data() + per);
+    }
+    after[0].assign((const float*)in.state.mem.data(), (const float*)in.state.mem.data() + per);
+    /* Slot 1 is the anchor, slot 0 the scratch (a count of 0 and garbage records, as a prefill
+     * leaves it), slot 2 untouched. */
+    T st(RAD_F32, {3, H, Dv, Dk}), id(RAD_I32, {1, 6}), cu(RAD_I32, {2}), acc(RAD_I32, {1});
+    for (int64_t i = 0; i < per; ++i) {
+        st.set(per + i, after[0][(size_t)i]);
+        st.set(i, 777.0f);
+        st.set(2 * per + i, 555.0f);
+    }
+    for (int64_t h = 0; h < H; ++h) st.set(h * Dv * Dk, 0.0f);
+    id.n({1, 1, 1, 0, 0, 0});
+    auto verify = [&](int64_t t0, int64_t m, int32_t na, T& out, const char* form = "anchor") {
+        cu.n({0, (int32_t)m});
+        acc.n({na});
+        A x;
+        x.t(rows(in.q, t0, m, qw)).t(rows(in.k, t0, m, kw)).t(rows(in.v, t0, m, vw))
+            .t(rows(in.a, t0, m, H)).t(rows(in.b, t0, m, H * n)).t(in.alog).t(in.dtb).t(st)
+            .t(id).t(cu).t(acc).tnull().t(out)
+            .i("M", m).i("heads", H).i("head_k", Dk).i("head_v", Dv).i("householder", n)
+            .d("scale", 1.0 / std::sqrt((double)Dk)).d("l2_eps", 1e-6).s("mode", "verify")
+            .s("dtype", "f32").s("state_form", form);
+        return run("gdp_update", x);
+    };
+    /* Windows (first token, rows, num_accepted of the previous window): the committed prefix
+     * advances by num_accepted each step, so window k starts where the accepted tokens end. */
+    struct Step { int64_t t0, m; int32_t na; };
+    const Step steps[] = { { 0, 4, 3 }, { 1, 4, 1 }, { 3, 4, 2 }, { 7, 4, 4 }, { 10, 2, 3 } };
+    int64_t committed = 0;
+    for (size_t k = 0; k < sizeof steps / sizeof *steps; ++k) {
+        const Step& sp = steps[k];
+        T o(RAD_F32, {sp.m, H, Dv});
+        /* After the first window num_accepted is that window's acceptance: the committed prefix
+         * is the previous window's first token plus num_accepted. */
+        if (k > 0) committed = steps[k - 1].t0 + sp.na;
+        REQUIRE_EQ(committed, sp.t0);
+        REQUIRE_EQ(verify(sp.t0, sp.m, sp.na, o), RAD_OK);
+        for (int64_t i = 0; i < per; ++i) CHECK_EQ(st.at(per + i), after[(size_t)committed][(size_t)i]);
+        for (int64_t i = 0; i < sp.m * H * Dv; ++i) CHECK_EQ(o.at(i), ref_o.at(sp.t0 * H * Dv + i));
+        for (int64_t h = 0; h < H; ++h) CHECK_EQ(st.at(h * Dv * Dk), (float)sp.m);
+        for (int64_t i = 0; i < per; ++i) CHECK_EQ(st.at(2 * per + i), 555.0f);
+    }
+    /* Refusals, before any write: num_accepted past the count, a window past the six records, a
+     * one-column index row, and an unknown form. */
+    T o7(RAD_F32, {7, H, Dv}), o1(RAD_F32, {1, H, Dv});
+    CHECK_EQ(verify(0, 1, 5, o1), RAD_E_SHAPE);
+    CHECK_EQ(verify(0, 7, 1, o7), RAD_E_SHAPE);
+    CHECK_EQ(verify(0, 1, 1, o1, "per_slot"), RAD_E_INVAL);
+    T id1(RAD_I32, {1, 1});
+    id1.n({1});
+    std::swap(id, id1);
+    CHECK_EQ(verify(0, 1, 1, o1), RAD_E_SHAPE);
+    std::swap(id, id1);
+    /* gdp_chunk under anchor commits column 0 and clears the count; the verify after it then
+     * replays nothing even at num_accepted 4. */
+    {
+        T o(RAD_F32, {5, H, Dv});
+        for (int64_t i = 0; i < per; ++i) st.set(per + i, after[0][(size_t)i]);
+        cu.n({0, 5});
+        A x;
+        x.t(rows(in.q, 0, 5, qw)).t(rows(in.k, 0, 5, kw)).t(rows(in.v, 0, 5, vw))
+            .t(rows(in.a, 0, 5, H)).t(rows(in.b, 0, 5, H * n)).t(in.alog).t(in.dtb).t(st)
+            .t(id).t(cu).tnull().t(o)
+            .i("M", 5).i("heads", H).i("head_k", Dk).i("head_v", Dv).i("householder", n)
+            .i("chunk", 4).d("scale", 1.0 / std::sqrt((double)Dk)).d("l2_eps", 1e-6)
+            .s("dtype", "f32").s("state_form", "anchor");
+        REQUIRE_EQ(run("gdp_chunk", x), RAD_OK);
+        for (int64_t h = 0; h < H; ++h) CHECK_EQ(st.at(h * Dv * Dk), 0.0f);
+        std::vector<float> chunked((const float*)st.mem.data() + per, (const float*)st.mem.data() + 2 * per);
+        T o2(RAD_F32, {1, H, Dv});
+        REQUIRE_EQ(verify(5, 1, 4, o2), RAD_OK);
+        for (int64_t i = 0; i < per; ++i) CHECK_EQ(st.at(per + i), chunked[(size_t)i]);
+    }
 }
 
 /* The refusals: a Householder count past four, an f16 state, an unknown mode. */

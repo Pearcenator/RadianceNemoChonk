@@ -39,8 +39,8 @@
  * The MTP head (`mtp_*`, `mtp_layers.0.*`; mtp_vision_io.md §1) is a serial drafter
  * (rad_block_ml5_mtp.h, Ml5Mtp) around one more Sdsa and NemoChonkMoe at layer index n_sub (72),
  * declared when the deployment speculates (rad_ctx_draft_head) and by rad-convert, which declares
- * at max_spec 4 and so keeps the head's tensors. Speculative decoding is not served yet
- * (rad_block_gdp.h). The Pixtral tower (`vision_encoder.*`, `pre_mm_projector_norm`, `patch_merger`,
+ * at max_spec 4 and so keeps the head's tensors. Under speculation the GDP trunk keeps its state
+ * in the anchor form (rad_block_gdp.h), so a rejected draft resumes from the committed state. The Pixtral tower (`vision_encoder.*`, `pre_mm_projector_norm`, `patch_merger`,
  * `vision_language_adapter`; rad_block_vision.h, PixtralNative) is declared when the deployment
  * gives the encoder a pass (RadBuildCtx::max_enc_patches) and the checkpoint carries it: its rows
  * replace the [IMG] placeholders' embeddings before the embedding's reduce (mtp_vision_io.md §2.5;
@@ -568,16 +568,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 (long long)s.moe.experts, world);
         return RAD_E_UNSUPPORTED;
     }
-    /* Speculation is not served: the GDP trunk's verify cannot roll back under the core's state
-     * layout (rad_block_gdp.h). A declare at max_spec > 0 still succeeds, because rad-convert
-     * declares there to write the MTP head; what is certainly a serve is refused here, the rest at
-     * the first verify step (GdpQ::step). --spec-ngram is only ever a serve. */
-    if (ctx->max_spec > 0 && ctx->draft_head_off) {
-        fprintf(stderr, "radiance: mistrallarge5: --spec-ngram %d: speculative decoding is not "
-                        "served (the GDP trunk's verify cannot roll back yet); serve with "
-                        "num-speculative-tokens: 0\n", ctx->max_spec);
-        return RAD_E_UNSUPPORTED;
-    }
     m.want_mtp = rad_ctx_draft_head(ctx) != 0;
     if (m.want_mtp) {
         if (s.n_mtp == 0) {
@@ -800,11 +790,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     /* Every declare is the same graph at any max_tok. The vision tower's rows per output row (the
-     * 2 x 2 merge), so an encoder pass bound is whole merged rows. No draft depth, although the
-     * metadata states the MTP head (mtp.n_layers 1, mtp.depth 3): speculation is not served yet
-     * (rad_block_gdp.h), so num-speculative-tokens `auto` must resolve to 0, not to a depth the
-     * first verify step refuses. When the GDP verify is served this reports mtp.depth (a serial
-     * head, any depth runs, so not fixed). */
+     * 2 x 2 merge), so an encoder pass bound is whole merged rows. The draft depth is the MTP
+     * head's (params.json mtp.depth 3), what num-speculative-tokens `auto` resolves to; a serial
+     * head runs at any depth the GDP anchor records hold (rad_block_gdp.h), so it is not fixed. */
+    if (rad_meta_geti(meta, "mtp.n_layers", 0) == 1) {
+        out->draft_depth = (int)rad_meta_geti(meta, "mtp.depth", Ml5Mtp::kDepth);
+        out->draft_depth_fixed = 0;
+    }
     out->shape_probe_ok = 1;
     if (PixtralNative::present(meta)) {
         if (rad_meta_geti(meta, "vision_encoder.spatial_merge_size", 0) != 2)

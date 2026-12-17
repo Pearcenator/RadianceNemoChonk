@@ -5,9 +5,14 @@
  * token widens its q row and its n key and value rows once (in_row: a dense f32 row is read in
  * place). The recurrent form is ref's loop; the chunked form is ref's WY blocking over `chunk`
  * expanded steps with the step Gram matrix formed once a chunk and the forward substitution run
- * as row AXPYs over head_v. Every decay factor is e^{x}, x <= 0 (ref_gdp.cpp). */
+ * as row AXPYs over head_v. Every decay factor is e^{x}, x <= 0 (ref_gdp.cpp).
+ *
+ * `state_form` anchor is ref's (abi/rad_gdp_anchor.h): a verify replays the last window's
+ * accepted records onto column 0, publishes it, and writes a record a row and the count; a
+ * prefill commits column 0 and clears the count. */
 #include "avx_vec.h"
 #include "avx_common.h"
+#include "rad_gdp_anchor.h"
 
 #include <cmath>
 #include <cstring>
@@ -57,6 +62,8 @@ void scal(float* x, float s, int64_t n) {
 
 struct Gdp {
     int64_t H = 0, K = 0, V = 0, n = 0, T = 0, N = 0, width = 0, slots = 0;
+    bool anchor = false;
+    int64_t groups = 0, gstr = 0, fstr = 0, tmax = 0;   /* abi/rad_gdp_anchor.h */
     float scale = 1, eps = 1e-6f;
     Rows q, k, v, a, b, o;
     const RadTensor *alog = nullptr, *dtb = nullptr, *state = nullptr, *idx = nullptr,
@@ -113,6 +120,17 @@ struct Gdp {
         const int64_t base = soff(slot, h);
         for (int64_t e = 0; e < V; ++e) out_row(state, base + e * state->stride[2], K, S + e * K);
     }
+    /* Under `anchor`: the scratch slot and element i of head h's block in it. */
+    int64_t scratch(int64_t s) const { return slot(s, width / 2); }
+    int64_t fat(int64_t scr, int64_t h, int64_t i) const {
+        return soff(scr, h) + (i / K) * state->stride[2] + (i % K) * state->stride[3];
+    }
+    float fld(int64_t scr, int64_t h, int64_t i) const { return ldt(state, fat(scr, h, i)); }
+    void fst(int64_t scr, int64_t h, int64_t i, float x) const { stt(state, fat(scr, h, i), x); }
+    void set_count(int64_t scr, int64_t h, float c) const {
+        if (scr >= 0)
+            for (int64_t gi = 0; gi < groups; ++gi) fst(scr, h, gi, c);
+    }
 };
 
 int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
@@ -161,13 +179,34 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
         return RAD_E_SHAPE;
     g->width = idx.shape[1];
     g->slots = st.shape[0];
+    const char* form = p_str(a, "state_form", "per_candidate");
+    g->anchor = !std::strcmp(form, "anchor");
+    if (!g->anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
+    if (g->anchor) {
+        g->groups = rad_gdp_anchor_groups(V);
+        g->gstr = rad_gdp_anchor_gstr(K, n);
+        g->fstr = rad_gdp_anchor_fstr(K, V, n);
+        g->tmax = rad_gdp_anchor_tmax(K, V, n);
+        if (g->tmax < 1 || g->width < 2) return RAD_E_SHAPE;
+    }
+    const int64_t most = g->anchor ? g->tmax : g->width;
     for (int64_t s = 0; s < g->N; ++s) {
         const int64_t b0 = g->begin(s), e0 = g->end(s), na = g->na(s);
-        if (b0 < 0 || e0 < b0 || e0 > T || na < 1 || na > g->width ||
-            (verify && e0 - b0 > g->width))
+        if (b0 < 0 || e0 < b0 || e0 > T || na < 1 || na > most || (verify && e0 - b0 > most))
             return RAD_E_SHAPE;
         for (int64_t j = 0; j < g->width; ++j)
             if (g->slot(s, j) >= g->slots) return RAD_E_SHAPE;
+        if (!g->anchor) continue;
+        const int64_t read = g->slot(s, 0), scr = g->scratch(s);
+        if (read >= 0 && (scr < 0 || scr == read)) return RAD_E_SHAPE;
+        if (verify && read >= 0 && g->warm(s))
+            for (int64_t h = 0; h < H; ++h)
+                for (int64_t gi = 0; gi < g->groups; ++gi) {
+                    const float c = g->fld(scr, h, gi);
+                    if (!std::isfinite(c) || c < 0 || c > (float)g->tmax || c != std::floor(c) ||
+                        (c > 0 && na > c))
+                        return RAD_E_SHAPE;
+                }
     }
     return RAD_OK;
 }
@@ -192,20 +231,61 @@ AVX_KERNEL(gdp_update) {
         const int64_t s = sh / H, h = sh % H;
         const int64_t b0 = g.begin(s), e0 = g.end(s);
         if (b0 == e0) continue;
-        const int64_t read = g.slot(s, verify ? g.na(s) - 1 : 0);
+        const int64_t read = g.slot(s, verify && !g.anchor ? g.na(s) - 1 : 0);
         if (read < 0) {
             zero_rows(g, h, b0, e0);
             continue;
         }
         float* S = scratch_f32((size_t)(V * K + 2 * K + 2 * V));
         float *qn = S + V * K, *kn = qn + K, *vv = kn + K, *ov = vv + V;
-        g.load_state(read, h, g.warm(s), S);
+        const bool warm = g.warm(s);
+        g.load_state(read, h, warm, S);
+        const int64_t scr = g.anchor ? g.scratch(s) : -1;
+        if (g.anchor && verify) {
+            /* The last window's accepted records onto the anchor, each 32-row group from its own
+             * copy, the same steps the token loop below runs; then published at column 0. */
+            const int64_t replay = warm ? (int64_t)g.fld(scr, h, 0) : 0;
+            for (int64_t r = 0; r < (replay ? g.na(s) : 0); ++r) {
+                const int64_t f = RAD_GDP_ANCHOR_REC0 + r * g.fstr;
+                for (int64_t gi = 0; gi < g.groups; ++gi) {
+                    const int64_t gb = f + gi * g.gstr, e_lo = 32 * gi;
+                    const int64_t e_hi = V < e_lo + 32 ? V : e_lo + 32;
+                    scal(S + e_lo * K, g.fld(scr, h, gb), (e_hi - e_lo) * K);
+                    for (int64_t j = 0; j < n; ++j) {
+                        for (int64_t d = 0; d < K; ++d)
+                            kn[d] = g.fld(scr, h, gb + RAD_GDP_ANCHOR_HDR + j * K + d);
+                        const float bt = g.fld(scr, h, gb + 1 + j);
+                        const int64_t vb = f + g.groups * g.gstr + j * V;
+                        for (int64_t e = e_lo; e < e_hi; ++e) {
+                            float* row = S + e * K;
+                            axpy(row, bt * (g.fld(scr, h, vb + e) - dotf(row, kn, K)), kn, K);
+                        }
+                    }
+                }
+            }
+            g.store_state(read, h, S);
+        }
         for (int64_t t = b0; t < e0; ++t) {
-            scal(S, sc_exp(g.decay(t, h)), V * K);
+            const float alpha = sc_exp(g.decay(t, h));
+            scal(S, alpha, V * K);
+            const bool record = g.anchor && verify;
+            const int64_t f = RAD_GDP_ANCHOR_REC0 + (t - b0) * g.fstr;
+            if (record)
+                for (int64_t gi = 0; gi < g.groups; ++gi) g.fst(scr, h, f + gi * g.gstr, alpha);
             for (int64_t j = 0; j < n; ++j) {
                 g.load_k(t, h, j, kn);
                 g.load_v(t, h, j, vv);
                 const float bt = g.beta(t, h, j);
+                if (record) {
+                    for (int64_t gi = 0; gi < g.groups; ++gi) {
+                        const int64_t gb = f + gi * g.gstr;
+                        g.fst(scr, h, gb + 1 + j, bt);
+                        for (int64_t d = 0; d < K; ++d)
+                            g.fst(scr, h, gb + RAD_GDP_ANCHOR_HDR + j * K + d, kn[d]);
+                    }
+                    for (int64_t e = 0; e < V; ++e)
+                        g.fst(scr, h, f + g.groups * g.gstr + j * V + e, vv[e]);
+                }
                 for (int64_t e = 0; e < V; ++e) {
                     float* row = S + e * K;
                     axpy(row, bt * (vv[e] - dotf(row, kn, K)), kn, K);
@@ -214,11 +294,12 @@ AVX_KERNEL(gdp_update) {
             g.load_q(t, h, qn);
             for (int64_t e = 0; e < V; ++e) ov[e] = dotf(S + e * K, qn, K);
             out_row(g.o.t, g.o.at(t, h * V), V, ov);
-            if (verify || t + 1 == e0) {
+            if ((verify && !g.anchor) || (!verify && t + 1 == e0)) {
                 const int64_t write = g.slot(s, verify ? t - b0 : 0);
                 if (write >= 0) g.store_state(write, h, S);
             }
         }
+        if (g.anchor) g.set_count(scr, h, verify ? (float)(e0 - b0) : 0.0f);
     }
     return RAD_OK;
 }
@@ -295,6 +376,7 @@ AVX_KERNEL(gdp_chunk) {
             }
         }
         g.store_state(slot, h, S);
+        if (g.anchor) g.set_count(g.scratch(s), h, 0.0f);
     }
     return RAD_OK;
 }

@@ -421,6 +421,10 @@ SHAPE_FN(ssd_update) {
 /* The gated DeltaProduct (ref_gdp.cpp): drawn q/k/v/a/b, one sequence of M tokens; gdp_update's
  * verify keeps a candidate state a token, so its state_idx row is M wide. */
 static int gdp_shape(const RadParam* p, int n_p, int operand, bool update, RadOpdDesc* out) {
+    /* The anchor form's replay records and its two-slot index need a hand-built fixture
+     * (tests/gdp_device_test.cpp, tests/ref_test.cpp), as kda_update's do. */
+    const char* form = gs(p, n_p, "state_form");
+    if (form && !std::strcmp(form, "anchor")) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), H = G("heads"), K = G("head_k"), V = G("head_v"),
                   n = G("householder");
