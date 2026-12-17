@@ -11,7 +11,7 @@
  *     [a | b]         = [w_decay; w_beta] x            one bf16 GEMM, `gdp_ab`   (24 + 72 rows)
  *     [q | k | v]    <- silu(depthwise causal conv, 4 taps, no bias)  `ple_conv`  §3
  *     o               = gdp_update / gdp_chunk(q, k, v, a, b; A_log, dt_bias)       §4, §7
- *     y               = rmsnorm_groups(o * silu(z), head_v, 1e-5) * o_norm          §5
+ *     y               = rmsnorm_groups(o * silu(z), head_v, 1e-5) * o_norm  `gdp_o_norm` §5
  *     out             = wo y                            `gdp_out`, column-sharded, then reduced
  *
  * Head-major rows (§2): row r of wk is head r / 384, Householder step (r / 128) % 3, so a rank's
@@ -30,14 +30,10 @@
  *
  * o_norm is RMSNormGated(1536, eps 1e-5, group 64, norm_before_gate False, silu): the gate comes
  * BEFORE the norm, a group is one head, and the gain is per element ([1536], no +1) (§5). That is
- * Mamba-2's gated norm, so it is nemotronh's three ops: act_mul (silu(z) * o), a gainless rmsnorm
- * over rows of head_v, and mul_weight with the [H * head_v] gain. gdn_gated_rmsnorm does not fit:
- * it norms before the gate and shares one [head_v] gain across heads.
- *
- * Cost of that split: the reference computes silu(z) * o, the norm and the gain in f32 and rounds
- * once to bf16; here silu(z), the product, the normed row and the gained row are each rounded to
- * bf16 (act_mul rounds its activation before the product). Four bf16 roundings where the reference
- * has one, about 2^-9 relative each. A fused gate-then-norm op would remove them.
+ * `gdp_o_norm`: silu(z) * o, the RMS over each head's head_v and the gain, in f32 and rounded once
+ * to bf16, as the reference computes it. gdn_gated_rmsnorm does not fit: it norms before the gate
+ * and shares one [head_v] gain across heads. (The act_mul -> rmsnorm -> mul_weight chain this
+ * replaced rounded four times, about 3.5e-3 relative from the reference over a head.)
  *
  * ============================== STATE AND STEPS ==============================
  *
@@ -148,7 +144,7 @@ struct GdpQ {
     QuantAct   q_o{};
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
     rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_chunk = 0;
-    rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_ar = 0;
+    rad_op     op_onorm = 0, op_ar = 0;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
 
@@ -272,25 +268,15 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                             RAD_WEIGHTS(w_a_log, w_dt_bias)),
                   { w.qkv, w.ab }, { w.core });
 
-    /* The mamba2 gate (see the header): silu(z) * o, the norm over each head's head_v, the gain. */
-    op_gate = rw(b, RAD_OP(b, "act_mul",
-                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
-                                      RAD_STR("act", "silu"), RAD_STR("dtype", "bf16")),
-                           RAD_NOWEIGHTS),
-                 { w.in, w.core }, { w.o.x });
-    op_norm = rw(b, RAD_OP(b, "rmsnorm",
-                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * H),
-                                      RAD_INT("n", cfg.head_v), RAD_F64("eps", cfg.norm_eps),
-                                      RAD_STR("dtype", "bf16")),
-                           RAD_NOWEIGHTS),
-                 { w.o.x }, { w.o.x });
-    op_gain = rw(b, RAD_OP(b, "mul_weight",
-                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
-                                      RAD_STR("dtype", "bf16")),
-                           RAD_WEIGHTS(w_gain)),
-                 { w.o.x }, { w.o.x });
-    if (!op_ab || !op_conv || !op_update || !op_chunk || !op_gate || !op_norm || !op_gain)
-        return RAD_E_INVAL;
+    /* The mamba2 gate (see the header): silu(z) * o, the norm over each head's head_v, the gain,
+     * one rounding. */
+    op_onorm = rw(b, RAD_OP(b, "gdp_o_norm",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                       RAD_INT("head_v", cfg.head_v), RAD_F64("eps", cfg.norm_eps),
+                                       RAD_STR("dtype", "bf16")),
+                            RAD_WEIGHTS(w_gain)),
+                  { w.in, w.core }, { w.o.x });
+    if (!op_ab || !op_conv || !op_update || !op_chunk || !op_onorm) return RAD_E_INVAL;
 
     const char* on = nm.f("blk.%d.gdp_out", l);
     RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
@@ -344,9 +330,8 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
             RAD_ISSUE_N(c, op_chunk, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                         kv_cache(kv_state, layer), idx, cu, init, brows(w.core, rows));
     }
-    RAD_ISSUE_N(c, op_gate, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T), brows(w.o.x, T));
-    RAD_ISSUE_N(c, op_norm, T * H, brows(w.o.x, T), RAD_NONE, brows(w.o.x, T));
-    RAD_ISSUE_N(c, op_gain, T, brows(w.o.x, T), RAD_W(w_gain), brows(w.o.x, T));
+    RAD_ISSUE_N(c, op_onorm, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T), RAD_W(w_gain),
+                brows(w.o.x, T));
     q_o.step(c, T);
     out.step(c, w.o, w.out, T);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);

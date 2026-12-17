@@ -22892,6 +22892,137 @@ static void wres_write_check(const Plugin& pl, int64_t M, int64_t n, int64_t ns,
     dfree_all();
 }
 
+/* The rest of NemoChonk's GDP mixer (r4d_gdp_mixer.hip), against libref's launch on the same bytes,
+ * held to bit identity (both use libref's exp and its summation order):
+ *
+ *   gdp_o_norm_bf16   z a column slice of a wider row (the input GEMM's gate part), o, the f32
+ *                     gain; heads x head_v with the vector form (head_v 64, 32, 128) and the
+ *                     one-wave form (head_v 48, a padded pitch); the padding past each row untouched
+ *   ple_conv_w4_bf16  a prefill (cold and warm windows, a residual or none) and a verify (windows
+ *                     of 1..4 rows, every num_accepted) over [slots, n, 6] windows; y and window */
+static void gdp_o_norm_check(const Plugin& pl, int64_t M, int64_t H, int64_t V, int64_t zpad,
+                             int iters = 0) {
+    const std::string nm = fmt("gdp_o_norm_bf16 M=%lld heads=%lld head_v=%lld zpad=%lld",
+                               (long long)M, (long long)H, (long long)V, (long long)zpad);
+    const RadKernelInfo* r = find(pl, "gdp_o_norm_bf16");
+    const RadKernelInfo* oracle = find_libref_row("gdp_o_norm");
+    if (!r || !oracle) { ok(nm.c_str(), false, "row or libref absent"); return; }
+    const int64_t n = H * V, zld = n + zpad, yld = n + 8;
+    std::vector<uint16_t> z((size_t)(M * zld), 0x7fc1), o((size_t)(M * n)), want((size_t)(M * yld), 0x1234);
+    nc_elem::fill(z, M, n, zld, 0x6d0u + (uint64_t)(M * 13 + n), 4.0f, false);
+    nc_elem::fill(o, M, n, n, 0x6e0u + (uint64_t)(M * 17 + n), 2.0f, false);
+    for (int64_t i = 0; i < V && i < n; ++i) o[(size_t)i] = 0;   /* a zero head: eps alone */
+    std::vector<float> g((size_t)n);
+    for (int64_t i = 0; i < n; ++i) g[(size_t)i] = 0.5f + (float)((i * 37) % 101) / 100.0f;
+    std::vector<RadParam> ps = { PI("M", M), PI("heads", H), PI("head_v", V), PF("eps", 1e-5),
+                                 PS("dtype", "bf16") };
+    std::vector<RadTensor> ht = { T(z.data(), RAD_BF16, { M, n }), T(o.data(), RAD_BF16, { M, n }),
+                                  T(g.data(), RAD_F32, { n }), T(want.data(), RAD_BF16, { M, n }) };
+    ht[0].stride[0] = zld; ht[3].stride[0] = yld;
+    RadArgs ha{};
+    ha.t = ht.data(); ha.n_t = 4; ha.p = ps.data(); ha.n_p = (int)ps.size(); ha.world_size = 1;
+    if (oracle->launch(&ha, nullptr) != RAD_OK) { ok(nm.c_str(), false, "oracle refused"); return; }
+    void* dz = dput(z);
+    void* d_o = dput(o);
+    void* dg = dput(g);
+    void* dy = dput(std::vector<uint16_t>((size_t)(M * yld), 0x1234));
+    std::vector<RadTensor> dt = { T(dz, RAD_BF16, { M, n }), T(d_o, RAD_BF16, { M, n }),
+                                  T(dg, RAD_F32, { n }), T(dy, RAD_BF16, { M, n }) };
+    dt[0].stride[0] = zld; dt[3].stride[0] = yld;
+    RadArgs da{};
+    da.t = dt.data(); da.n_t = 4; da.p = ps.data(); da.n_p = (int)ps.size(); da.world_size = 1;
+    const int rc = r->launch(&da, nullptr);
+    if (st_stream_sync(nullptr) != hipSuccess || rc != RAD_OK) {
+        ok(nm.c_str(), false, fmt("launch rc=%d", rc));
+        return;
+    }
+    const std::vector<uint16_t> got = dget<uint16_t>(dy, (size_t)(M * yld));
+    int64_t diff = 0;
+    bool guards = true;
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < yld; ++i) {
+            const size_t at = (size_t)(m * yld + i);
+            if (i < n) diff += got[at] != want[at];
+            else guards = guards && got[at] == 0x1234;
+        }
+    ok(nm.c_str(), diff == 0, fmt("%lld of %lld differ", (long long)diff, (long long)(M * n)));
+    ok((nm + " padding untouched").c_str(), guards);
+    if (iters > 0) {
+        const double us = st_time_us([&](int) { (void)r->launch(&da, nullptr); }, iters, nullptr);
+        std::printf("        %8.2f us  (%lld rows x %lld heads x %lld)\n", us, (long long)M,
+                    (long long)H, (long long)V);
+    }
+    dfree_all();
+}
+
+static void ple_conv_w4_check(const Plugin& pl, int64_t n, const std::vector<int>& len,
+                              const std::vector<int>& acc, bool resid, int iters = 0) {
+    const bool verify = !acc.empty();
+    std::string ls;
+    for (int l : len) ls += fmt("%d,", l);
+    const std::string nm = fmt("ple_conv_w4_bf16 n=%lld %s rows %s%s", (long long)n,
+                               verify ? "verify" : "prefill", ls.c_str(), resid ? " resid" : "");
+    const RadKernelInfo* r = find(pl, "ple_conv_w4_bf16");
+    const RadKernelInfo* oracle = find_libref_row("ple_conv");
+    if (!r || !oracle) { ok(nm.c_str(), false, "row or libref absent"); return; }
+    const int64_t N = (int64_t)len.size(), slots = N + 2, SL = 6, xld = n + 64;
+    std::vector<int32_t> cu((size_t)N + 1, 0), cidx((size_t)N), hini((size_t)N), nacc((size_t)N, 1);
+    for (int64_t s = 0; s < N; ++s) {
+        cu[(size_t)s + 1] = cu[(size_t)s] + len[(size_t)s];
+        cidx[(size_t)s] = (int32_t)(slots - 1 - s);
+        hini[(size_t)s] = (int32_t)(s % 2);
+        if (verify) nacc[(size_t)s] = acc[(size_t)s];
+    }
+    const int64_t M = cu[(size_t)N];
+    std::vector<uint16_t> x((size_t)(M * xld)), w((size_t)(n * 4)), rs((size_t)(M * n)),
+        cs((size_t)(slots * n * SL)), want((size_t)(M * n), 0x1234);
+    nc_elem::fill(x, M, n, xld, 0x7a0u + (uint64_t)(M + n), 3.0f, false);
+    nc_elem::fill(w, n, 4, 4, 0x7b0u + (uint64_t)n, 0.5f, false);
+    nc_elem::fill(rs, M, n, n, 0x7c0u + (uint64_t)M, 1.0f, false);
+    nc_elem::fill(cs, slots, n * SL, n * SL, 0x7d0u, 3.0f, false);
+    std::vector<uint16_t> wcs = cs;
+    std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("width", 4), PI("dilation", 1),
+                                 PS("dtype", "bf16") };
+    auto args = [&](void* px, void* pw, void* pcs, void* pcu, void* prs, void* pci, void* phi,
+                    void* pna, void* py) {
+        std::vector<RadTensor> t = {
+            T(px, RAD_BF16, { M, n }), T(pw, RAD_BF16, { n, 4 }), T(pcs, RAD_BF16, { slots, n, SL }),
+            T(pcu, RAD_I32, { N + 1 }), resid ? T(prs, RAD_BF16, { M, n }) : RadTensor{},
+            T(pci, RAD_I32, { N }), verify ? RadTensor{} : T(phi, RAD_I32, { N }),
+            verify ? T(pna, RAD_I32, { N }) : RadTensor{}, T(py, RAD_BF16, { M, n }) };
+        t[0].stride[0] = xld;
+        return t;
+    };
+    std::vector<RadTensor> ht = args(x.data(), w.data(), wcs.data(), cu.data(), rs.data(),
+                                     cidx.data(), hini.data(), nacc.data(), want.data());
+    RadArgs ha{};
+    ha.t = ht.data(); ha.n_t = 9; ha.p = ps.data(); ha.n_p = (int)ps.size(); ha.world_size = 1;
+    if (oracle->launch(&ha, nullptr) != RAD_OK) { ok(nm.c_str(), false, "oracle refused"); return; }
+    void *dx = dput(x), *dw = dput(w), *dcs = dput(cs), *dcu = dput(cu), *drs = dput(rs),
+         *dci = dput(cidx), *dhi = dput(hini), *dna = dput(nacc),
+         *dy = dput(std::vector<uint16_t>((size_t)(M * n), 0x1234));
+    std::vector<RadTensor> dt = args(dx, dw, dcs, dcu, drs, dci, dhi, dna, dy);
+    RadArgs da{};
+    da.t = dt.data(); da.n_t = 9; da.p = ps.data(); da.n_p = (int)ps.size(); da.world_size = 1;
+    const int rc = r->launch(&da, nullptr);
+    if (st_stream_sync(nullptr) != hipSuccess || rc != RAD_OK) {
+        ok(nm.c_str(), false, fmt("launch rc=%d", rc));
+        return;
+    }
+    const std::vector<uint16_t> gy = dget<uint16_t>(dy, (size_t)(M * n));
+    const std::vector<uint16_t> gs = dget<uint16_t>(dcs, cs.size());
+    int64_t yd = 0, sd = 0;
+    for (size_t i = 0; i < gy.size(); ++i) yd += gy[i] != want[i];
+    for (size_t i = 0; i < gs.size(); ++i) sd += gs[i] != wcs[i];
+    ok(nm.c_str(), yd == 0 && sd == 0, fmt("y %lld differ, window %lld differ", (long long)yd,
+                                           (long long)sd));
+    if (iters > 0) {
+        const double us = st_time_us([&](int) { (void)r->launch(&da, nullptr); }, iters, nullptr);
+        std::printf("        %8.2f us  (%lld rows x %lld channels)\n", us, (long long)M, (long long)n);
+    }
+    dfree_all();
+}
+
 /* NemoChonk-Nano's routed experts end to end on the card, as MoeQ issues them for an ungated MXFP4
  * layer (arch/common/rad_block_moe_q.h; tests/mistrallarge5_moe_test.cpp pins the declaration):
  *
@@ -40948,6 +41079,22 @@ static void device_phase(const Plugin& pl) {
          * chain. */
         nemochonk_moe_chain(pl, 1, true, 0);
         nemochonk_moe_chain(pl, 4, true, 0);
+    }
+    if (sel("gdp_o_norm_bf16")) {
+        gdp_o_norm_check(pl, 1, 24, 64, 16896);   /* NemoChonk TP1 decode, z in the gdp_in row */
+        gdp_o_norm_check(pl, 4, 12, 64, 8448);    /* TP2, a verify window */
+        gdp_o_norm_check(pl, 300, 6, 64, 0);      /* TP4, prefill */
+        gdp_o_norm_check(pl, 5, 3, 32, 8);
+        gdp_o_norm_check(pl, 7, 2, 128, 0);
+        gdp_o_norm_check(pl, 9, 3, 48, 3);        /* the one-wave form, an odd pitch */
+    }
+    if (sel("ple_conv_w4_bf16")) {
+        for (bool rsd : { false, true }) {
+            ple_conv_w4_check(pl, 16896, { 300, 33, 2 }, {}, rsd);
+            ple_conv_w4_check(pl, 8448, { 4, 3, 4, 1 }, { 1, 2, 4, 3 }, rsd);
+            ple_conv_w4_check(pl, 8448, { 1, 1 }, { 1, 1 }, rsd);
+            ple_conv_w4_check(pl, 645, { 40, 7 }, {}, rsd);   /* ragged: a channel a thread */
+        }
     }
     if (sel("wres_read_bf16")) {
         wres_read_check(pl, 1, 3072, 3, 0, false);

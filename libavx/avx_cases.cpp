@@ -239,6 +239,11 @@ std::vector<Case> build_cases() {
                                HI("householder", 3), HI("chunk", chunk),
                                HF("scale", 0.1767766952966369), HF("l2_eps", 1e-6),
                                HS("dtype", dt) });
+        /* The output gate at NemoChonk's head_v (64, vector-wide) and a ragged one (an x86 tail). */
+        add("gdp_o_norm", { HI("M", 5), HI("heads", 3), HI("head_v", 64), HF("eps", 1e-5),
+                            HS("dtype", dt) });
+        add("gdp_o_norm", { HI("M", 4), HI("heads", 2), HI("head_v", 21), HF("eps", 1e-5),
+                            HS("dtype", dt) });
         /* Nemotron-H's per-rank shape at four ranks is 32 heads x 64 over 2 groups of 128. */
         for (const char* mode : { "prefill", "verify" })
             add("ssd_update", { HI("M", 3), HI("heads", 4), HI("head_dim", 16), HI("d_state", 32),

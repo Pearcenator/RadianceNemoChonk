@@ -131,6 +131,8 @@ set(R4D_UNITS
   # NemoChonk's gated DeltaProduct: gdp_update (one wave a 32-row state slice) and gdp_chunk
   # (the WY block with its exact-operand products on the matrix cores).
   "r4d_gdp|"
+  # The rest of its mixer: the 4-tap conv and the output gate (gdp_o_norm).
+  "r4d_gdp_mixer|"
   # The hyper-connection gated residual (in place of pre-norm plus residual add). hc_read is two
   # launches behind one entry point: the mix depends on every column of the low-rank waist, so it
   # needs a grid-wide barrier.

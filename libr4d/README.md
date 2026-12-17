@@ -41,6 +41,8 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `gdn_gated_rmsnorm_h128_bf16` | gated RMS norm over a 128-channel row, `out = rms(x) . w . act(z)` |
 | `gdp_update_k128_bf16` | NemoChonk's gated DeltaProduct a token at a time (decode, verify, sequential prefill): one 128-lane workgroup a (32-row state slice, head, sequence), four lanes a state row, f32 throughout; head_k 128, head_v a multiple of 32 to 128, 1-4 Householder steps |
 | `gdp_chunk_k128_c64_bf16` | the same over prefill rows in the chunked WY form, blocks of 64 steps: exact-operand Gram and state products on WMMA (raw bf16 q/k, f32 as a bf16 hi + lo pair), forward substitution and output sums in f32; 2-4 Householder steps |
+| `gdp_o_norm_bf16` | the GDP mixer's output gate in one pass: `o·silu(z)`, the RMS over each head's head_v (squares summed in libref's order from LDS), the f32 gain, one rounding; bit-identical to libref |
+| `ple_conv_w4_bf16` | `ple_conv` at 4 taps and dilation 1 (the GDP/KDA/RDA short convolution, optional residual): eight channels a thread over a 32-token tile at prefill, one a thread at decode, the rolling window (prefill and num_accepted layouts) from tile 0; silu through expf with libref's exact exp near a bf16 rounding boundary, so bit-identical to libref |
 | `ar_oneshot_2rank_exact` | one-shot push all-reduce over P2P, exactly 2 ranks, exact bf16/fp16/fp32 |
 | `ar_oneshot_2rank_wht6` | the same handshake with a Walsh-Hadamard-rotated 6-bit wire payload (lossy) |
 | `gemm_bf16_nt_m16` | the M ≤ 16 band (the MoE router gate), forwarded to `gemm_bf16_nt_m64`; no kernel of its own |

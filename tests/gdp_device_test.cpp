@@ -1,7 +1,9 @@
 /* NemoChonk's gated DeltaProduct mixer on the card: libr4d's gdp_update and gdp_chunk rows
- * (libr4d/r4d_gdp.hip) against libref's launches of the same ops, and the libgeneric rows that
- * serve the rest of the mixer (arch/mistrallarge5/rad_block_gdp.h: ple_conv, act_mul, the
- * gainless rmsnorm over head_v groups, mul_weight) against libref at the mixer's shapes.
+ * (libr4d/r4d_gdp.hip) against libref's launches of the same ops, and the rows that serve the rest
+ * of the mixer (arch/mistrallarge5/rad_block_gdp.h; libr4d/r4d_gdp_mixer.hip: ple_conv_w4, the
+ * short convolution, and gdp_o_norm, the output gate) against libref at the mixer's shapes. With
+ * --perf, the timings include the mixer's conv and gate against the libgeneric chain they replaced
+ * (ple_conv_bf16, act_mul, the gainless rmsnorm, mul_weight).
  *
  * Every token operand is laid out as the block issues it: q, k and v are column slices of the
  * convolution's [T, q|k|v] rows, a and b of the [T, a|b] projection's, each read at the fused
@@ -558,122 +560,168 @@ void check_anchor_prefill(const KernelPlugin& r4d, const KernelPlugin& ref) {
 
 /* ================================================================== the rest of the mixer */
 
-/* ple_conv over the block's [q|k|v] slice of the gdp_in row, prefill (has_init) and a decode step
- * (num_accepted), against libref; then act_mul, the per-head rmsnorm and mul_weight. */
-void check_mixer_ops(const KernelPlugin& r4d, const KernelPlugin& ref, int H) {
-    const int n = 3, V = 64;
+/* bf16 outputs against the oracle's: how many differ, the worst distance in representable steps
+ * (bf16 patterns on a monotone integer line), and NaN agreement. */
+struct UlpCmp {
+    long diff = 0, worst = 0, n = 0;
+    void add(uint16_t got, uint16_t want) {
+        auto ord = [](uint16_t h) { return (h & 0x8000u) ? -(long)(h & 0x7fffu) : (long)h; };
+        const long d = std::labs(ord(got) - ord(want));
+        ++n;
+        if (d) { ++diff; worst = std::max(worst, d); }
+    }
+};
+
+/* The mixer's conv operands: x the [q|k|v] slice of the gdp_in row (pitch inw), resid optional. */
+struct ConvCase {
+    const char* name;
+    std::vector<int> len;   /* rows a sequence */
+    int mode;               /* 0 prefill (has_init), 1 decode/verify (num_accepted) */
+    std::vector<int> acc;   /* num_accepted a sequence (mode 1) */
+    bool resid = false;
+};
+
+int run_conv(Fn fn, const ConvCase& cc, int T, int N, int conv, int inw, int slots, int SL,
+             void* x, void* wv, void* st, void* c, void* rs, void* ci, void* hi, void* na, void* y) {
+    RadTensor t[9] = {
+        tensor(x, RAD_BF16, { T, conv }, { inw, 1 }), tensor(wv, RAD_BF16, { conv, 4 }),
+        tensor(st, RAD_BF16, { slots, conv, SL }), tensor(c, RAD_I32, { N + 1 }),
+        cc.resid ? tensor(rs, RAD_BF16, { T, conv }) : RadTensor{},
+        tensor(ci, RAD_I32, { N }), cc.mode == 0 ? tensor(hi, RAD_I32, { N }) : RadTensor{},
+        cc.mode == 1 ? tensor(na, RAD_I32, { N }) : RadTensor{}, tensor(y, RAD_BF16, { T, conv }) };
+    Params P;
+    P.i("M", T); P.i("n", conv); P.i("width", 4); P.i("dilation", 1); P.s("dtype", "bf16");
+    RadArgs a{};
+    a.t = t; a.n_t = 9; a.p = P.p.data(); a.n_p = (int)P.p.size();
+    return fn(&a, nullptr);
+}
+
+int run_o_norm(Fn fn, int T, int H, int V, int inw, void* z, void* o, void* g, void* y) {
+    const int zd = H * V;
+    RadTensor t[4] = { tensor(z, RAD_BF16, { T, zd }, { inw, 1 }), tensor(o, RAD_BF16, { T, zd }),
+                       tensor(g, RAD_F32, { zd }), tensor(y, RAD_BF16, { T, zd }) };
+    Params P;
+    P.i("M", T); P.i("heads", H); P.i("head_v", V); P.f("eps", 1e-5); P.s("dtype", "bf16");
+    RadArgs a{};
+    a.t = t; a.n_t = 4; a.p = P.p.data(); a.n_p = (int)P.p.size();
+    return fn(&a, nullptr);
+}
+
+/* ple_conv (libr4d's ple_conv_w4_bf16) over the block's [q|k|v] slice of the gdp_in row, against
+ * libref: prefill with cold and warm windows, a decode step, verify windows of 1..4 rows with every
+ * num_accepted, and the residual form. Output and window bit-identical. Then gdp_o_norm against
+ * libref, bit-identical too (head_v 48 takes the one-wave-a-head form), and the act_mul -> rmsnorm
+ * -> mul_weight chain it replaces measured against libref: its four roundings, which the fused op
+ * removes. */
+void check_mixer_ops(const KernelPlugin& r4d, const KernelPlugin& ref, int H, int V = 64) {
+    const int n = 3;
     const int conv = H * K + H * n * K + H * n * V, zd = H * V, inw = conv + zd;
-    struct Shape { const char* name; std::vector<int> len; bool decode; };
-    const Shape shapes[] = { { "prefill 2 sequences (300, 212 rows)", { 300, 212 }, false },
-                             { "decode 4 sequences, one row each", { 1, 1, 1, 1 }, true } };
-    for (const Shape& sh : shapes) {
-        const int N = (int)sh.len.size();
+    const ConvCase cases[] = {
+        { "prefill 3 seqs (300, 212, 2), cold+warm", { 300, 212, 2 }, 0, {} },
+        { "decode 4 sequences, one row each", { 1, 1, 1, 1 }, 1, { 1, 1, 1, 1 } },
+        { "verify windows 4,3,4,2 accepted 1,2,4,3", { 4, 3, 4, 2 }, 1, { 1, 2, 4, 3 } },
+        { "verify 4-row windows, accepted 4,1,3,2", { 4, 4, 4, 4 }, 1, { 4, 1, 3, 2 } },
+        { "prefill 2 seqs (65, 33) with a residual", { 65, 33 }, 0, {}, true },
+        { "decode 2 seqs with a residual", { 1, 1 }, 1, { 1, 1 }, true },
+    };
+    const RadKernelInfo* rk = ref.row("ref_ple_conv");
+    const RadKernelInfo* gk = r4d.row("ple_conv_w4_bf16");
+    if (!rk || !gk) { std::printf("  ple_conv_w4_bf16 or ref_ple_conv absent  FAIL\n"); ++g_fail; return; }
+    for (const ConvCase& cc : cases) {
+        const int N = (int)cc.len.size();
         std::vector<int32_t> cu(N + 1, 0);
-        for (int s = 0; s < N; ++s) cu[s + 1] = cu[s] + sh.len[s];
+        for (int s = 0; s < N; ++s) cu[s + 1] = cu[s] + cc.len[s];
         const int T = cu[N];
-        std::vector<uint16_t> in((size_t)T * inw), w((size_t)conv * 4), core((size_t)T * zd);
+        std::vector<uint16_t> in((size_t)T * inw), w((size_t)conv * 4), rs((size_t)T * conv);
         for (auto& x : in) x = bf(nrm());
         for (auto& x : w) x = bf(0.5f * nrm());
-        for (auto& x : core) x = bf(nrm());
-        const int slots = N + 3, SL = 3;
+        for (auto& x : rs) x = bf(nrm());
+        const int slots = N + 3, SL = 6;   /* hist 3 + three drafts */
         std::vector<uint16_t> cst((size_t)slots * conv * SL);
         for (auto& x : cst) x = bf(nrm());
         std::vector<int32_t> cidx(N), hinit(N), nacc(N, 1);
-        for (int s = 0; s < N; ++s) { cidx[s] = slots - 1 - s; hinit[s] = s % 2; }
+        for (int s = 0; s < N; ++s) {
+            cidx[s] = slots - 1 - s;
+            hinit[s] = s % 2;
+            if (cc.mode == 1) nacc[s] = cc.acc[s];
+        }
+        std::vector<uint16_t> ry((size_t)T * conv, 0), rst = cst;
+        const int rrc = run_conv(rk->launch, cc, T, N, conv, inw, slots, SL, in.data(), w.data(),
+                                 rst.data(), cu.data(), rs.data(), cidx.data(), hinit.data(),
+                                 nacc.data(), ry.data());
+        Device<uint16_t> din(in), dw(w), dst(cst), drs(rs), dy(std::vector<uint16_t>((size_t)T * conv, 0));
+        Device<int32_t> dcu(cu), dci(cidx), dhi(hinit), dna(nacc);
+        const int grc = run_conv(gk->launch, cc, T, N, conv, inw, slots, SL, din.p, dw.p, dst.p,
+                                 dcu.p, drs.p, dci.p, dhi.p, dna.p, dy.p);
+        hipcheck(hipDeviceSynchronize(), "sync");
+        const std::vector<uint16_t> gy = dy.get(), gs = dst.get();
+        long ydiff = 0, sdiff = 0;
+        for (size_t i = 0; i < gy.size(); ++i) ydiff += gy[i] != ry[i];
+        for (size_t i = 0; i < gs.size(); ++i) sdiff += gs[i] != rst[i];
+        const bool ok = rrc == RAD_OK && grc == RAD_OK && ydiff == 0 && sdiff == 0;
+        std::printf("  ple_conv_w4_bf16, n %5d, %-44s y %ld/%zu differ, window %ld/%zu  %s\n", conv,
+                    cc.name, ydiff, gy.size(), sdiff, gs.size(), ok ? "PASS" : "FAIL");
+        if (!ok) ++g_fail;
+    }
+
+    /* gdp_o_norm against libref and against the three-op chain. */
+    const RadKernelInfo* ok_ = r4d.row("gdp_o_norm_bf16");
+    const RadKernelInfo* ro = ref.row("ref_gdp_o_norm");
+    if (!ok_ || !ro) { std::printf("  gdp_o_norm_bf16 or ref_gdp_o_norm absent  FAIL\n"); ++g_fail; return; }
+    for (int T : { 1, 4, 37, 512 }) {
+        std::vector<uint16_t> in((size_t)T * inw), core((size_t)T * zd);
+        for (auto& x : in) x = bf(2.0f * nrm());
+        for (auto& x : core) x = bf(nrm());
+        /* Specials in the first row: a zero head, huge and tiny gates. */
+        for (int i = 0; i < V; ++i) core[(size_t)i] = 0;
+        in[(size_t)conv + V] = bf(80.0f);
+        in[(size_t)conv + V + 1] = bf(-80.0f);
+        in[(size_t)conv + V + 2] = bf(1e-30f);
         std::vector<float> gain(zd);
         for (auto& x : gain) x = uni(0.5f, 1.5f);
-
-        auto run_conv = [&](Fn fn, void* x, void* wv, void* st, void* c, void* ci, void* hi,
-                            void* na, void* y) {
-            RadTensor t[9] = {
-                tensor(x, RAD_BF16, { T, conv }, { inw, 1 }), tensor(wv, RAD_BF16, { conv, 4 }),
-                tensor(st, RAD_BF16, { slots, conv, SL }), tensor(c, RAD_I32, { N + 1 }), RadTensor{},
-                tensor(ci, RAD_I32, { N }), sh.decode ? RadTensor{} : tensor(hi, RAD_I32, { N }),
-                sh.decode ? tensor(na, RAD_I32, { N }) : RadTensor{}, tensor(y, RAD_BF16, { T, conv }) };
-            Params P;
-            P.i("M", T); P.i("n", conv); P.i("width", 4); P.i("dilation", 1); P.s("dtype", "bf16");
-            RadArgs a{};
-            a.t = t; a.n_t = 9; a.p = P.p.data(); a.n_p = (int)P.p.size();
-            return fn(&a, nullptr);
-        };
-        /* conv */
-        {
-            std::vector<uint16_t> ry((size_t)T * conv, 0), rst = cst;
-            const RadKernelInfo* rk = ref.row("ref_ple_conv");
-            const RadKernelInfo* gk = r4d.row("ple_conv_bf16");
-            const int rrc = run_conv(rk->launch, in.data(), w.data(), rst.data(), cu.data(),
-                                     cidx.data(), hinit.data(), nacc.data(), ry.data());
-            Device<uint16_t> din(in), dw(w), dst(cst), dy(std::vector<uint16_t>((size_t)T * conv, 0));
-            Device<int32_t> dcu(cu), dci(cidx), dhi(hinit), dna(nacc);
-            const int grc = run_conv(gk->launch, din.p, dw.p, dst.p, dcu.p, dci.p, dhi.p, dna.p, dy.p);
-            hipcheck(hipDeviceSynchronize(), "sync");
-            double nn = 0;
-            const double ey = rel_l2_bf(ry, dy.get(), &nn), es = rel_l2_bf(rst, dst.get(), nullptr);
-            const bool ok = rrc == RAD_OK && grc == RAD_OK && ey < 4e-3 && es == 0.0 && nn > 0;
-            std::printf("  ple_conv_bf16 (libgeneric), n %d, %-36s y %.2e  window %.1e  %s\n", conv,
-                        sh.name, ey, es, ok ? "PASS" : "FAIL");
-            if (!ok) ++g_fail;
-        }
-        /* act_mul(silu(z), o) with z the gate slice of the gdp_in row */
         std::vector<uint16_t> ry((size_t)T * zd, 0);
+        const int rrc = run_o_norm(ro->launch, T, H, V, inw, in.data() + conv, core.data(),
+                                   gain.data(), ry.data());
+        Device<uint16_t> din(in), dc(core), dy(std::vector<uint16_t>((size_t)T * zd, 0x1234));
+        Device<float> dg(gain);
+        const int grc = run_o_norm(ok_->launch, T, H, V, inw, din.p + conv, dc.p, dg.p, dy.p);
+        hipcheck(hipDeviceSynchronize(), "sync");
+        const std::vector<uint16_t> gy = dy.get();
+        UlpCmp c;
+        for (size_t i = 0; i < gy.size(); ++i) c.add(gy[i], ry[i]);
+        /* The chain it replaces, on libref: act_mul, the gainless rmsnorm over head_v rows,
+         * mul_weight. Its four roundings against the fused op's one. */
+        std::vector<uint16_t> chain((size_t)T * zd, 0);
         {
-            auto run = [&](Fn fn, void* z, void* o, void* y) {
-                RadTensor t[3] = { tensor(z, RAD_BF16, { T, zd }, { inw, 1 }),
-                                   tensor(o, RAD_BF16, { T, zd }), tensor(y, RAD_BF16, { T, zd }) };
-                Params P;
-                P.i("M", T); P.i("n", zd); P.s("act", "silu"); P.s("dtype", "bf16");
-                RadArgs a{};
-                a.t = t; a.n_t = 3; a.p = P.p.data(); a.n_p = (int)P.p.size();
-                return fn(&a, nullptr);
-            };
-            const int rrc = run(ref.row("ref_act_mul")->launch, in.data() + conv, core.data(), ry.data());
-            Device<uint16_t> din(in), dc(core), dy(std::vector<uint16_t>((size_t)T * zd, 0));
-            const int grc = run(r4d.row("act_mul_bf16")->launch, din.p + conv, dc.p, dy.p);
-            hipcheck(hipDeviceSynchronize(), "sync");
-            const double e = rel_l2_bf(ry, dy.get(), nullptr);
-            const bool ok = rrc == RAD_OK && grc == RAD_OK && e < 4e-3;
-            std::printf("  act_mul_bf16 (libgeneric), silu gate, n %d, %-36s %.2e  %s\n", zd, sh.name, e,
-                        ok ? "PASS" : "FAIL");
-            if (!ok) ++g_fail;
+            RadTensor t[3] = { tensor(in.data() + conv, RAD_BF16, { T, zd }, { inw, 1 }),
+                               tensor(core.data(), RAD_BF16, { T, zd }),
+                               tensor(chain.data(), RAD_BF16, { T, zd }) };
+            Params P;
+            P.i("M", T); P.i("n", zd); P.s("act", "silu"); P.s("dtype", "bf16");
+            RadArgs a{};
+            a.t = t; a.n_t = 3; a.p = P.p.data(); a.n_p = (int)P.p.size();
+            (void)ref.row("ref_act_mul")->launch(&a, nullptr);
+            RadTensor tn[3] = { tensor(chain.data(), RAD_BF16, { (int64_t)T * H, V }), RadTensor{},
+                                tensor(chain.data(), RAD_BF16, { (int64_t)T * H, V }) };
+            Params Pn;
+            Pn.i("M", (int64_t)T * H); Pn.i("n", V); Pn.f("eps", 1e-5); Pn.s("dtype", "bf16");
+            RadArgs an{};
+            an.t = tn; an.n_t = 3; an.p = Pn.p.data(); an.n_p = (int)Pn.p.size();
+            (void)ref.row("ref_rmsnorm")->launch(&an, nullptr);
+            RadTensor tg[3] = { tensor(chain.data(), RAD_BF16, { T, zd }), tensor(gain.data(), RAD_F32, { zd }),
+                                tensor(chain.data(), RAD_BF16, { T, zd }) };
+            Params Pg;
+            Pg.i("M", T); Pg.i("n", zd); Pg.s("dtype", "bf16");
+            RadArgs ag{};
+            ag.t = tg; ag.n_t = 3; ag.p = Pg.p.data(); ag.n_p = (int)Pg.p.size();
+            (void)ref.row("ref_mul_weight")->launch(&ag, nullptr);
         }
-        /* rmsnorm with no gain over rows of head_v (M = T * H), in place, then mul_weight */
-        {
-            auto run_norm = [&](Fn fn, void* x) {
-                RadTensor t[3] = { tensor(x, RAD_BF16, { (int64_t)T * H, V }), RadTensor{},
-                                   tensor(x, RAD_BF16, { (int64_t)T * H, V }) };
-                Params P;
-                P.i("M", (int64_t)T * H); P.i("n", V); P.f("eps", 1e-5); P.s("dtype", "bf16");
-                RadArgs a{};
-                a.t = t; a.n_t = 3; a.p = P.p.data(); a.n_p = (int)P.p.size();
-                return fn(&a, nullptr);
-            };
-            auto run_gain = [&](Fn fn, void* x, void* gw) {
-                RadTensor t[3] = { tensor(x, RAD_BF16, { T, zd }), tensor(gw, RAD_F32, { zd }),
-                                   tensor(x, RAD_BF16, { T, zd }) };
-                Params P;
-                P.i("M", T); P.i("n", zd); P.s("dtype", "bf16");
-                RadArgs a{};
-                a.t = t; a.n_t = 3; a.p = P.p.data(); a.n_p = (int)P.p.size();
-                return fn(&a, nullptr);
-            };
-            std::vector<uint16_t> rx = ry;
-            const int r1 = run_norm(ref.row("ref_rmsnorm")->launch, rx.data());
-            std::vector<uint16_t> rn = rx;
-            const int r2 = run_gain(ref.row("ref_mul_weight")->launch, rx.data(), gain.data());
-            Device<uint16_t> dx(ry);
-            Device<float> dg(gain);
-            const int g1 = run_norm(r4d.row("rmsnorm_bf16")->launch, dx.p);
-            hipcheck(hipDeviceSynchronize(), "sync");
-            const std::vector<uint16_t> dn = dx.get();
-            const int g2 = run_gain(r4d.row("mul_weight_bf16")->launch, dx.p, dg.p);
-            hipcheck(hipDeviceSynchronize(), "sync");
-            const double en = rel_l2_bf(rn, dn, nullptr), eg = rel_l2_bf(rx, dx.get(), nullptr);
-            const bool ok = r1 == RAD_OK && r2 == RAD_OK && g1 == RAD_OK && g2 == RAD_OK && en < 4e-3 &&
-                            eg < 6e-3;
-            std::printf("  rmsnorm_bf16 gainless (n %d) + mul_weight_bf16 f32 gain, %-26s %.2e / %.2e  %s\n",
-                        V, sh.name, en, eg, ok ? "PASS" : "FAIL");
-            if (!ok) ++g_fail;
-        }
+        const double ech = rel_l2_bf(ry, chain, nullptr);
+        const bool ok = rrc == RAD_OK && grc == RAD_OK && c.diff == 0;
+        std::printf("  gdp_o_norm_bf16, %2d heads x %3d, M=%3d: vs libref %ld/%ld differ (worst %ld ulp);"
+                    " the 3-op chain sits %.1e from libref  %s\n", H, V, T, c.diff, c.n, c.worst, ech,
+                    ok ? "PASS" : "FAIL");
+        if (!ok) ++g_fail;
     }
 }
 
@@ -720,6 +768,71 @@ void perf(const KernelPlugin& r4d) {
             DevData dd(d);
             const float us = 1e3f * time_ms([&] { (void)launch_gdp(c, d, dd.bufs(), uk->launch); }, 20);
             std::printf("  gdp_update  heads %2d  decode M=1 x %2d sequences (verify)   %9.1f us\n", H, N, us);
+        }
+    }
+    /* The rest of the mixer: the conv and the output gate, against the libgeneric rows that
+     * served them before (ple_conv_bf16; act_mul_bf16 -> rmsnorm_bf16 -> mul_weight_bf16). */
+    const RadKernelInfo* cv_new = r4d.row("ple_conv_w4_bf16");
+    const RadKernelInfo* cv_old = r4d.row("ple_conv_bf16");
+    const RadKernelInfo* on_new = r4d.row("gdp_o_norm_bf16");
+    const RadKernelInfo* am = r4d.row("act_mul_bf16");
+    const RadKernelInfo* rn = r4d.row("rmsnorm_bf16");
+    const RadKernelInfo* mw = r4d.row("mul_weight_bf16");
+    if (cv_new && cv_old && on_new && am && rn && mw) {
+        std::printf("  the mixer's conv and output gate: libgeneric (before) -> libr4d (after)\n");
+        for (int H : { 24, 12 }) {
+            const int n = 3, V = 64;
+            const int conv = H * K + H * n * K + H * n * V, zd = H * V, inw = conv + zd;
+            struct P { const char* what; std::vector<int> len; int mode; };
+            const P shapes[] = { { "decode 1 seq", { 1 }, 1 }, { "decode 2 seqs", { 1, 1 }, 1 },
+                                 { "verify 2 x 4 rows", { 4, 4 }, 1 }, { "prefill 512", { 512 }, 0 },
+                                 { "prefill 2048", { 2048 }, 0 } };
+            for (const P& sh : shapes) {
+                ConvCase cc{ sh.what, sh.len, sh.mode, std::vector<int>(sh.len.size(), 1) };
+                const int N = (int)sh.len.size();
+                std::vector<int32_t> cu(N + 1, 0);
+                for (int s = 0; s < N; ++s) cu[s + 1] = cu[s] + sh.len[s];
+                const int T = cu[N], slots = N, SL = 6;
+                std::vector<uint16_t> in((size_t)T * inw), core((size_t)T * zd);
+                for (auto& x : in) x = bf(nrm());
+                for (auto& x : core) x = bf(nrm());
+                std::vector<int32_t> cidx(N), hinit(N, 1), nacc(N, 1);
+                for (int s = 0; s < N; ++s) cidx[s] = s;
+                std::vector<float> gain(zd, 1.0f);
+                Device<uint16_t> din(in), dw(std::vector<uint16_t>((size_t)conv * 4, bf(0.25f))),
+                    dst(std::vector<uint16_t>((size_t)slots * conv * SL, 0)),
+                    dy(std::vector<uint16_t>((size_t)T * conv, 0)), dc(core),
+                    dz(std::vector<uint16_t>((size_t)T * zd, 0));
+                Device<int32_t> dcu(cu), dci(cidx), dhi(hinit), dna(nacc);
+                Device<float> dg(gain);
+                auto conv_us = [&](const RadKernelInfo* k) {
+                    return 1e3f * time_ms([&] {
+                        (void)run_conv(k->launch, cc, T, N, conv, inw, slots, SL, din.p, dw.p, dst.p,
+                                       dcu.p, nullptr, dci.p, dhi.p, dna.p, dy.p); }, 50);
+                };
+                const float c_old = conv_us(cv_old), c_new = conv_us(cv_new);
+                const float g_new = 1e3f * time_ms([&] {
+                    (void)run_o_norm(on_new->launch, T, H, V, inw, din.p + conv, dc.p, dg.p, dz.p); }, 50);
+                /* The chain: act_mul into dz, the gainless norm over head_v rows in place, the gain. */
+                RadTensor t1[3] = { tensor(din.p + conv, RAD_BF16, { T, zd }, { inw, 1 }),
+                                    tensor(dc.p, RAD_BF16, { T, zd }), tensor(dz.p, RAD_BF16, { T, zd }) };
+                Params P1; P1.i("M", T); P1.i("n", zd); P1.s("act", "silu"); P1.s("dtype", "bf16");
+                RadArgs a1{}; a1.t = t1; a1.n_t = 3; a1.p = P1.p.data(); a1.n_p = (int)P1.p.size();
+                RadTensor t2[3] = { tensor(dz.p, RAD_BF16, { (int64_t)T * H, V }), RadTensor{},
+                                    tensor(dz.p, RAD_BF16, { (int64_t)T * H, V }) };
+                Params P2; P2.i("M", (int64_t)T * H); P2.i("n", V); P2.f("eps", 1e-5); P2.s("dtype", "bf16");
+                RadArgs a2{}; a2.t = t2; a2.n_t = 3; a2.p = P2.p.data(); a2.n_p = (int)P2.p.size();
+                RadTensor t3[3] = { tensor(dz.p, RAD_BF16, { T, zd }), tensor(dg.p, RAD_F32, { zd }),
+                                    tensor(dz.p, RAD_BF16, { T, zd }) };
+                Params P3; P3.i("M", T); P3.i("n", zd); P3.s("dtype", "bf16");
+                RadArgs a3{}; a3.t = t3; a3.n_t = 3; a3.p = P3.p.data(); a3.n_p = (int)P3.p.size();
+                const float g_old = 1e3f * time_ms([&] {
+                    (void)am->launch(&a1, nullptr); (void)rn->launch(&a2, nullptr);
+                    (void)mw->launch(&a3, nullptr); }, 50);
+                std::printf("    heads %2d %-18s conv %7.1f -> %7.1f us   gate (3 ops) %7.1f -> %7.1f us"
+                            "   mixer total %7.1f -> %7.1f us\n", H, sh.what, c_old, c_new, g_old,
+                            g_new, c_old + g_old, c_new + g_new);
+            }
         }
     }
     /* libr4d's gated delta net chunk scan over the same expanded-step count (3 x M steps), for
@@ -821,8 +934,12 @@ int main(int argc, char** argv) {
                        { { 4 }, { 4 }, { 4 }, { 4 } }, { { 1 }, { 3 }, { 1 }, { 4 } });
     check_anchor_prefill(r4d, ref);
 
-    std::printf("\nthe rest of the mixer (libgeneric rows the selector reaches on gfx1201) against libref:\n");
+    std::printf("\nthe rest of the mixer (libr4d's ple_conv_w4 and gdp_o_norm) against libref:\n");
     check_mixer_ops(r4d, ref, 24);
+    check_mixer_ops(r4d, ref, 12);
+    check_mixer_ops(r4d, ref, 4, 32);
+    check_mixer_ops(r4d, ref, 2, 128);
+    check_mixer_ops(r4d, ref, 3, 48);
 
     if (want_perf) perf(r4d);
     std::printf("\ngdp device test: %d failure(s)\n", g_fail);

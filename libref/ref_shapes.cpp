@@ -444,6 +444,13 @@ static int gdp_shape(const RadParam* p, int n_p, int operand, bool update, RadOp
 }
 SHAPE_FN(gdp_update) { return gdp_shape(p, n_p, operand, true, out); }
 SHAPE_FN(gdp_chunk) { return gdp_shape(p, n_p, operand, false, out); }
+SHAPE_FN(gdp_o_norm) {
+    const int64_t M = G("M"), H = G("heads"), V = G("head_v");
+    if (M < 1 || H < 1 || V < 1 || V > 1024) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, H * V }).t(D, { M, H * V }).f32({ H * V }).t(D, { M, H * V })
+        .finish("gdp_o_norm", operand, out);
+}
 
 static int64_t mhc_part_stride(int64_t hc) { return (hc * (hc + 2) + 1 + 3) / 4 * 4; }
 static bool mhc_geom(const RadParam* p, int n_p, int64_t* M, int64_t* n, int64_t* hc) {

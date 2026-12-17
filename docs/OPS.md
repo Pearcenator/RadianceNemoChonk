@@ -50,7 +50,7 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `raon_mhc_agg` | `M`(range) `n` `streams` `dtype` | `stream`, `h_pre` → `y` (gate-weighted sum of the streams, one rounding) |
 | `raon_mhc_mix` | `M`(range) `n` `streams` `dtype` | `stream`, `branch`, `h_post`, `h_res` → `out` (`h_res @ stream + h_post ⊗ branch`, one rounding) |
 | `wres_read` | `M`(range) `n` `streams` `dtype` | `s`, `r`w → `y` (NemoChonk wide residual read: `sum_k bf16(sigmoid(r_k)) * s_k`, one rounding; factors not normalised) |
-| `wres_write` | `M`(range) `n` `streams` `max_forget`:f64 `dtype` | `u`, `u2`?, `w`w, `ret`w, `s`:inout (`s_k = rd(rd(s_k*gamma_k) + U*beta_k)`, `beta = 2 sigmoid(w)`, `gamma = 1 - max_forget*sigmoid(-ret)`, `U = rd(u + u2)` when `u2` is present) |
+| `wres_write` | `M`(range) `n` `streams` `max_forget`:f64 `dtype` | `u`, `u2`?, `w`w, `ret`w, `s`:inout (s_k = rd(rd(s_k*gamma_k) + U*beta_k), beta = 2 sigmoid(w), gamma = 1 - max_forget*sigmoid(-ret), U = rd(u + u2) when u2 is present) |
 | `layernorm` | `M`(range) `n` `eps`:f64 `dtype` | `x`, `w`w, `b`w? → `y` |
 | `grid_embed` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
 | `grid_embed_pad` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
@@ -75,7 +75,7 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `pool_rows` | `M`(range) `n` `k` `mult`:f64/opt `dtype` | `x` → `y` (one mean row a window of k rows) |
 | `pool_cols` | `M`(range) `n` `k` `mult`:f64/opt `dtype` | `x` → `y` (one mean column a window of k columns) |
 | `relu` | `M`(range) `n` `dtype` | `x` → `y` |
-| `relu2_clamped` | `M`(range) `n` `limit`:f64 `round`/opt `dtype` | `x` → `y` (`max(limit·tanh(x/limit), 0)²` in f32, rounded once; `round` 1 rounds the clamp to y's dtype before squaring) |
+| `relu2_clamped` | `M`(range) `n` `limit`:f64 `round`/opt `dtype` | `x` → `y` (max(limit·tanh(x/limit), 0)² in f32, rounded once; round 1 rounds the clamp to y's dtype before squaring) |
 | `clamp` | `M`(range) `n` `dtype` | `x`, `lo`w, `hi`w → `y` |
 | `conv2d` | `M`(range) `width` `cin` `cout` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `dtype` `t_last`/opt `act`/opt `stride_w`/opt | `x`, `w`w, `cu_seqlens`, `valid`? → `y`; `b`w? |
 | `conv2d_unfold` | `M`(range) `width` `cin` `kh` `kw` `stride` `pad` `cu_div`/opt `valid_stride`/opt `t_last`/opt `dtype` | `x`, `cu_seqlens`, `valid`? → `y` |
@@ -379,8 +379,9 @@ Short causal convolution, recurrent/chunked delta-net state update and checkpoin
 | op | params | operands |
 |---|---|---|
 | `kda_update` | `M`(range) `heads` `head_k` `head_v` `lower_bound`:f64 `scale`:f64 `l2_eps`:f64 `mode` `dtype` `state_form`/opt `state_fp16`/opt | `q`, `k`, `v`, `a`, `b`, `A_log`w, `dt_bias`w, `state`:inout, `state_idx`, `cu`, `num_accepted`?, `has_init`? → `o` |
-| `gdp_update` | `M`(range) `heads` `head_k` `head_v` `householder` `scale`:f64 `l2_eps`:f64 `mode` `dtype` `state_form`/opt | `q`, `k`, `v`, `a`, `b`, `A_log`w, `dt_bias`w, `state`:inout, `state_idx`, `cu`, `num_accepted`?, `has_init`? → `o` (NemoChonk's gated DeltaProduct a token at a time: decay once, `householder` delta steps in order, one read; kda_update's state contract, `state_form` per_candidate or anchor with abi/rad_gdp_anchor.h's records) |
-| `gdp_chunk` | `M`(range) `heads` `head_k` `head_v` `householder` `chunk`/opt `scale`:f64 `l2_eps`:f64 `dtype` `state_form`/opt | `q`, `k`, `v`, `a`, `b`, `A_log`w, `dt_bias`w, `state`:inout, `state_idx`, `cu`, `has_init`? → `o` (the same over prefill rows in the chunked WY form, `chunk` steps a block, default 64; under `state_form` anchor it also clears the scratch slot's record count) |
+| `gdp_update` | `M`(range) `heads` `head_k` `head_v` `householder` `scale`:f64 `l2_eps`:f64 `mode` `dtype` `state_form`/opt | `q`, `k`, `v`, `a`, `b`, `A_log`w, `dt_bias`w, `state`:inout, `state_idx`, `cu`, `num_accepted`?, `has_init`? → `o` (NemoChonk's gated DeltaProduct a token at a time: decay once, householder delta steps in order, one read; kda_update's state contract, state_form per_candidate or anchor with abi/rad_gdp_anchor.h's records) |
+| `gdp_chunk` | `M`(range) `heads` `head_k` `head_v` `householder` `chunk`/opt `scale`:f64 `l2_eps`:f64 `dtype` `state_form`/opt | `q`, `k`, `v`, `a`, `b`, `A_log`w, `dt_bias`w, `state`:inout, `state_idx`, `cu`, `has_init`? → `o` (the same over prefill rows in the chunked WY form, chunk steps a block, default 64; under state_form anchor it also clears the scratch slot's record count) |
+| `gdp_o_norm` | `M`(range) `heads` `head_v` `eps`:f64 `dtype` | `z`, `o`, `w`w → `y` (the GDP output gate: o·silu(z), an RMS norm over each head's head_v, the per-element f32 gain, in f32 and rounded once) |
 | `rda_v_scale` | `M`(range) `heads` `head_v` `dtype` | `v`, `beta`, `delta` → `o` |
 | `ssd_update` | `M`(range) `heads` `head_dim` `d_state` `groups` `mode` `dtype` `state_form`/opt | `x`, `B`, `C`, `dt`, `A_log`w, `dt_bias`w, `D`w, `state`:inout, `state_idx`, `cu`, `num_accepted`?, `has_init`? → `o` |
 | `gdn_conv_prep` | `M`(range) `head_k` `head_v` `chunk`/der `conv_width` `l2_eps`:f64/opt `softplus_thr`:f64/opt | `x`, `w`w, `b`w?, `A_log`w, `dt_bias`w, `conv_state`:inout, `cu`, `a`?, `b_gate`?, `cache_idx`?, `has_init`? → `q`,`k`,`v`,`g`,`beta` |

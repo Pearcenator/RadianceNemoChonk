@@ -1318,6 +1318,16 @@ static const RadConstraint cGdpChunk[] = {
     C_GE("householder", 2), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
     C_IN("dtype", "bf16"),
 };
+/* The rest of the GDP mixer (r4d_gdp_mixer.hip): the 4-tap conv at dilation 1, and
+ * the output gate at any head_v up to 1024 (head_v / 8 a power of two up to 32 takes the vector
+ * form, the rest one wave a head). */
+static const RadConstraint cPleConvW4[] = {
+    C_IN("dtype", "bf16"), C_EQ("width", 4), C_EQ("dilation", 1), C_GE("n", 1),
+};
+static const RadConstraint cGdpONorm[] = {
+    C_GE("heads", 1), C_LE("heads", 65535), C_GE("head_v", 1), C_LE("head_v", 1024),
+    C_IN("dtype", "bf16"),
+};
 /* q_len <= 8 is the register window: the fold preloads a sequence's tokens into registers and
  * indexes them at compile time, as the standalone update does. The entry point checks the conv
  * cache's depth against the same bound. */
@@ -4539,6 +4549,20 @@ ROW_DEV_NOTUNE("gdp_chunk_k128_c64_bf16", "gdp_chunk", "gdn",
     "head_k 128, head_v a multiple of 32 up to 128, householder 2..4, blocks of 64 steps (any `chunk` is served), varlen",
     "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state; the state's WMMA products as bf16 hi + lo pairs, the split form's weights too (three products a k step); scratch about 1 KB a (token, head) at householder 3, 52 MB at 24 heads and 2048 tokens",
     R4D_PRIO_ONLY, cGdpChunk, r4d_rad_gdp_chunk, r4d_rad_gdp_chunk_scratch),
+
+ROW_DEV_NOTUNE("gdp_o_norm_bf16", "gdp_o_norm", "gdn",
+    "the GDP output gate in one pass: o * silu(z), the RMS over a head's head_v (squares summed in order from LDS, libref's), the f32 gain, one rounding",
+    "any heads, head_v up to 1024; head_v / 8 lanes of eight columns a head when that is a power of two up to 32 and the rows are 16-byte aligned, else one wave a head",
+    "bf16 z/o/y, f32 gain, f32 arithmetic; silu's exp is libref's (double, rounded to f32); bit-identical to libref",
+    R4D_PRIO_ONLY, cGdpONorm, r4d_rad_gdp_o_norm),
+
+/* ple_conv at 4 taps and dilation 1 (the GDP, KDA and RDA mixers' short convolution). Other
+ * widths and dilations (Qwen4-Exp's PLE at dilation 3) stay libgeneric's ple_conv_bf16. */
+ROW_DEV_NOTUNE("ple_conv_w4_bf16", "ple_conv", "norm",
+    "depthwise causal conv, 4 taps, dilation 1, silu, optional residual add; eight channels a thread with a three-row shift register over a 32-token tile, the rolling window written back from tile 0",
+    "width 4, dilation 1; prefill (has_init) and decode/verify (num_accepted) windows; any n (eight channels a thread when n, the row pitches and bases allow 16-byte access)",
+    "bf16 activations, weights and conv state; i32 cu, slots, has_init and num_accepted; bit-identical to libref",
+    R4D_PRIO_ONLY, cPleConvW4, r4d_rad_ple_conv_w4),
 
 ROW_DEV_NOTUNE("gdn_kkt_solve_k128_c64_bf16", "gdn_kkt_solve", "gdn",
     "gdn chunk preamble: A = (I + strict_lower(diag(beta) K K^T e^dg))^-1, gram never in HBM",

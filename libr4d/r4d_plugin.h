@@ -518,6 +518,9 @@ int r4d_rad_gdn_recurrent_update(const RadArgs*, RadStream);
 int r4d_rad_gdp_update        (const RadArgs*, RadStream);
 int r4d_rad_gdp_chunk         (const RadArgs*, RadStream);
 int64_t r4d_rad_gdp_chunk_scratch(const RadArgs*);
+/* The rest of the GDP mixer (r4d_gdp_mixer.hip): the output gate and the 4-tap conv. */
+int r4d_rad_gdp_o_norm        (const RadArgs*, RadStream);
+int r4d_rad_ple_conv_w4       (const RadArgs*, RadStream);
 /* gdn_conv_update folded into the recurrent update's prologue for the decode shape; q/k/v are
  * never written (r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip). */
 int r4d_rad_gdn_conv_recurrent_update(const RadArgs*, RadStream);

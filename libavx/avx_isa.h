@@ -154,7 +154,7 @@ int         avx_par_force(int threads);
     /* ---- Raon Delta Attention (RDA): its recurrence is kda_update's; this is the erase/write V fold */ \
     X(rda_v_scale)                                                                                       \
     /* ---- gated DeltaProduct (NemoChonk's linear attention) */                                 \
-    X(gdp_update)           X(gdp_chunk)                                                          \
+    X(gdp_update)           X(gdp_chunk)            X(gdp_o_norm)                                \
     /* ---- collectives */                                                                        \
     X(all_reduce)           X(all_gather)                                                         \
     /* ---- image generation */                                                                   \

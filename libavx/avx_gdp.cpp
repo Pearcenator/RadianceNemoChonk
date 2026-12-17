@@ -380,3 +380,54 @@ AVX_KERNEL(gdp_chunk) {
     }
     return RAD_OK;
 }
+
+/* The GDP output gate, ref_gdp_o_norm's arithmetic: per row and head, x = o * silu(z) in f32, the
+ * RMS over head_v, then x * (1/rms) * w, rounded once. A row is widened whole (in_row), so the
+ * heads of a row share one pass over z and o. */
+AVX_KERNEL(gdp_o_norm) {
+    if (!rad_args_have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *z = &a->t[0], *o = &a->t[1], *w = &a->t[2], *y = &a->t[3];
+    const int64_t H = p_int(a, "heads", 0), V = p_int(a, "head_v", 0), n = H * V;
+    const float eps = p_f32(a, "eps", 1e-5f);
+    if (H <= 0 || V <= 0) return RAD_E_SHAPE;
+    if (V > 1024) return RAD_E_UNSUPPORTED;
+    const int64_t M = band_rows(numel(y) / n, p_int(a, "M", 0));
+    if (M <= 0 || numel(o) < M * n || numel(z) < M * n || numel(w) < n) return RAD_E_SHAPE;
+    const int64_t zs = laststride(z), os = laststride(o), ys = laststride(y);
+
+    float* gain = (float*)scratch_raw((size_t)n * sizeof(float) + 64);
+    {
+        const int64_t ws = laststride(w);
+        if (ws == 1) row_to_f32(w->dtype, w->data, gain, n);
+        else for (int64_t i = 0; i < n; ++i) gain[i] = ldt(w, i * ws);
+    }
+
+    AVX_PARALLEL_FOR_IF(M * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < M; ++r) {
+        const int64_t zb = rowoff(z, r, n), ob = rowoff(o, r, n), yb = rowoff(y, r, n);
+        float* zbuf = scratch_f32((size_t)n);
+        float* obuf = scratch_f32_b((size_t)n);
+        float* ybuf = scratch_f32_c((size_t)n);
+        const float* zv = zs == 1 ? in_row(z, zb, n, zbuf) : zbuf;
+        if (zs != 1) for (int64_t i = 0; i < n; ++i) zbuf[i] = ldt(z, zb + i * zs);
+        const float* ov = os == 1 ? in_row(o, ob, n, obuf) : obuf;
+        if (os != 1) for (int64_t i = 0; i < n; ++i) obuf[i] = ldt(o, ob + i * os);
+        for (int64_t h = 0; h < H; ++h) {
+            float* x = ybuf + h * V;
+            const float *zh = zv + h * V, *oh = ov + h * V, *gh = gain + h * V;
+            int64_t i = 0;
+            for (; i + VF_N <= V; i += VF_N)
+                vf_storeu(x + i, vf_mul(vf_loadu(oh + i), vf_silu(vf_loadu(zh + i))));
+            for (; i < V; ++i) x[i] = oh[i] * (zh[i] / (1.0f + sc_exp(-zh[i])));
+            const float sc = 1.0f / std::sqrt(row_sumsq(x, V) / (float)V + eps);
+            const vf vs = vf_set1(sc);
+            i = 0;
+            for (; i + VF_N <= V; i += VF_N)
+                vf_storeu(x + i, vf_mul(vf_mul(vf_loadu(x + i), vs), vf_loadu(gh + i)));
+            for (; i < V; ++i) x[i] = x[i] * sc * gh[i];
+        }
+        if (ys == 1) out_row(y, yb, n, ybuf);
+        else for (int64_t j = 0; j < n; ++j) stt(y, yb + j * ys, ybuf[j]);
+    }
+    return RAD_OK;
+}

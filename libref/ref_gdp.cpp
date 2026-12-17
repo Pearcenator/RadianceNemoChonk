@@ -455,3 +455,44 @@ int ref_gdp_chunk(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+/* ------------------------------------------------------------------ gdp_o_norm */
+/* The GDP mixer's output gate (spec gdp.md §5; Mistral's RMSNormGated over groups of head_v with
+ * norm_before_gate False, the mamba_ssm rmsnorm_fn it calls): per row t and head h, in f32 from the
+ * bf16 inputs,
+ *
+ *     x_i = o[t, h, i] * silu(z[t, h, i])          silu(z) = z * sigmoid(z)
+ *     y_i = round( x_i * (1 / sqrt(mean_i x_i^2 + eps)) * w[h * head_v + i] )
+ *
+ * one rounding to y's dtype, where the act_mul -> rmsnorm -> mul_weight chain it replaces rounds
+ * four times. The gain is per element across all heads ([heads * head_v], used raw). z may be a
+ * column slice of a wider row (the gate part of the fused input GEMM's output). */
+int ref_gdp_o_norm(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *z = &a->t[0], *o = &a->t[1], *w = &a->t[2], *y = &a->t[3];
+    const int64_t H = p_int(a, "heads", 0), V = p_int(a, "head_v", 0), n = H * V;
+    const float eps = p_f32(a, "eps", 1e-5f);
+    enum { kMaxV = 1024 };   /* a head's row lives in a stack frame */
+    if (H <= 0 || V <= 0) return RAD_E_SHAPE;
+    if (V > kMaxV) return RAD_E_UNSUPPORTED;
+    const int64_t M = band_rows(numel(y) / n, p_int(a, "M", 0));
+    if (M <= 0 || numel(o) < M * n || numel(z) < M * n || numel(w) < n) return RAD_E_SHAPE;
+    const int64_t zs = laststride(z), os = laststride(o), ys = laststride(y), ws = laststride(w);
+
+    REF_PAR_FOR(M * n)
+    for (int64_t rh = 0; rh < M * H; ++rh) {
+        const int64_t r = rh / H, h = rh % H;
+        const int64_t zb = rowoff(z, r, n) + h * V * zs, ob = rowoff(o, r, n) + h * V * os;
+        const int64_t yb = rowoff(y, r, n) + h * V * ys;
+        float x[kMaxV];
+        float ss = 0.0f;
+        for (int64_t i = 0; i < V; ++i) {
+            x[i] = ldt(o, ob + i * os) * act_silu(ldt(z, zb + i * zs));
+            ss += x[i] * x[i];
+        }
+        const float sc = 1.0f / std::sqrt(ss / (float)V + eps);
+        for (int64_t i = 0; i < V; ++i)
+            stt(y, yb + i * ys, x[i] * sc * ldt(w, (h * V + i) * ws));
+    }
+    return RAD_OK;
+}

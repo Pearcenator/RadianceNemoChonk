@@ -3252,7 +3252,7 @@ TEST(op_vocabulary) {
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "mhc_head",
         "swiglu_clamped", "relu2_clamped", "router_sigmoid_topk", "router_ernie_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
-        "kda_update", "ssd_update", "rda_v_scale", "gdp_update", "gdp_chunk",
+        "kda_update", "ssd_update", "rda_v_scale", "gdp_update", "gdp_chunk", "gdp_o_norm",
         "layernorm", "add", "mul", "mul_weight", "silu_mul", "gelu_mul", "act_mul", "seg_mean",
         "seg_softmax_pool",
         "seg_mean_bf16_sum",
@@ -15687,6 +15687,8 @@ std::vector<Geo> geometries() {
         G("gdp_chunk", "M", 3, a.i("M", R).i("heads", 2).i("head_k", 8).i("head_v", 4)
                                .i("householder", 3).i("chunk", 4).d("scale", 0.35)
                                .d("l2_eps", 1e-6).s("dtype", "f32")),
+        G("gdp_o_norm", "M", 3, a.i("M", R).i("heads", 2).i("head_v", 4).d("eps", 1e-5)
+                                    .s("dtype", "bf16")),
         G("mla_attn", "M", 3, a.i("M", R).i("latent_dim", 8).i("heads", 2).i("blocks", 2)
                               .i("block_size", 4).d("scale", 0.125).s("dtype", "f32")),
         G("mla_project", "M", 3, a.i("M", R).i("heads", 2).i("head_dim", 4).i("latent_dim", 6)

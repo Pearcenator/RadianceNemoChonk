@@ -77,6 +77,7 @@ REF_OP_DECL(ref_rda_v_scale);
 REF_OP_DECL(ref_ssd_update);
 REF_OP_DECL(ref_gdp_update);
 REF_OP_DECL(ref_gdp_chunk);
+REF_OP_DECL(ref_gdp_o_norm);
 REF_OP_DECL(ref_hc_read);
 REF_OP_DECL(ref_hc_write);
 REF_OP_DECL(ref_hc_write_read);
