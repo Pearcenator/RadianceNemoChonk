@@ -514,6 +514,9 @@ int64_t r4d_rad_attn_decode_h256_gqa8_i8_scratch(const RadArgs*);
 int r4d_rad_gdn_chunk_scan      (const RadArgs*, RadStream);
 int r4d_rad_gdn_kkt_solve       (const RadArgs*, RadStream);
 int r4d_rad_gdn_recurrent_update(const RadArgs*, RadStream);
+/* NemoChonk's gated DeltaProduct (r4d_gdp.hip): the recurrent and chunked forms. */
+int r4d_rad_gdp_update        (const RadArgs*, RadStream);
+int r4d_rad_gdp_chunk         (const RadArgs*, RadStream);
 /* gdn_conv_update folded into the recurrent update's prologue for the decode shape; q/k/v are
  * never written (r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip). */
 int r4d_rad_gdn_conv_recurrent_update(const RadArgs*, RadStream);
@@ -681,6 +684,9 @@ int     r4d_rad_moe_gemm_bf16      (const RadArgs*, RadStream);
 int64_t r4d_rad_moe_gemm_bf16_scratch(const RadArgs*);
 int     r4d_rad_moe_gather         (const RadArgs*, RadStream);
 int     r4d_rad_scale_rows         (const RadArgs*, RadStream);
+int     r4d_rad_relu2_clamped      (const RadArgs*, RadStream);
+int     r4d_rad_wres_read          (const RadArgs*, RadStream);
+int     r4d_rad_wres_write         (const RadArgs*, RadStream);
 int64_t r4d_rad_moe_gather_scratch (const RadArgs*);
 
 /* -- quantisation, norms and the fusions (r4d_*quant*.hip, r4d_qk_norm_rope_gate.hip) -- */
@@ -920,6 +926,10 @@ int r4d_rad_dsa_token_score(const RadArgs*, RadStream);
 int r4d_rad_dsa_token_select(const RadArgs*, RadStream);
 int r4d_rad_mla_attn_sparse(const RadArgs*, RadStream);
 int64_t r4d_rad_mla_attn_sparse_scratch(const RadArgs*);
+int r4d_rad_mqa_attn_sparse_h256(const RadArgs*, RadStream);
+int64_t r4d_rad_mqa_attn_sparse_h256_scratch(const RadArgs*);
+int r4d_rad_dsa_quant_pow2(const RadArgs*, RadStream);
+int r4d_rad_kv_store_fp8ds(const RadArgs*, RadStream);
 int r4d_shape_dsa_index_store(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dsa_token_score(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dsa_token_select(const RadParam*, int, int, RadOpdDesc*);
@@ -1034,6 +1044,8 @@ int r4d_shape_moe_gemm_i8     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_moe_gemm_i8_mod4(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_moe_gather     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_scale_rows     (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_wres_read      (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_wres_write     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_scale          (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_attn_paged_rel (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_quant_act_fp8      (const RadParam*, int, int operand, RadOpdDesc*);

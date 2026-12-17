@@ -1304,6 +1304,20 @@ static const RadConstraint cGdnKktSolve[] = {
 static const RadConstraint cGdnRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128),
 };
+/* r4d_gdp.hip: head_k is compiled in, head_v is whole 32-row slices (a wave's lanes, or the
+ * chunk kernel's two 16-row value tiles). The chunk kernel holds a block's query rows in 32 LDS
+ * rows, which 64 steps fill only at householder >= 2; `chunk` is not constrained because the
+ * kernel always blocks at 64 steps, which equals any other block to summation order (OPS.md). */
+static const RadConstraint cGdpUpdate[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 1), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("mode", "prefill verify"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdpChunk[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 2), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("dtype", "bf16"),
+};
 /* q_len <= 8 is the register window: the fold preloads a sequence's tokens into registers and
  * indexes them at compile time, as the standalone update does. The entry point checks the conv
  * cache's depth against the same bound. */
@@ -1509,6 +1523,15 @@ static const RadConstraint cLoraShrinkWmmaQ[] = {
 static const RadConstraint cScaleRows[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
+/* NemoChonk's (mistrallarge5) elementwise ops, bf16 rows (r4d_nemochonk_elem_bf16.hip). The entry
+ * points take any n and row pitch (eight columns a thread where pitches and bases allow) and at
+ * most 8 streams, ref_wres.cpp's bound. */
+static const RadConstraint cRelu2Clamped[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWres[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+};
 /* The gated residual. `n <= 7552` and `hc <= 4` bound hc*n at 30208, inside the 30576 bf16
  * elements kernel A can hold the normed row in after its 4384 bytes of static planes in 64 KiB
  * (kHcLdsMaxHN); no device fallback exists for a wider stream (libref is host domain). 7552 is the
@@ -1594,7 +1617,8 @@ static const RadConstraint cDsaIndexStore[] = { C_GE("M", 1), C_EQ("n", 128), C_
 static const RadConstraint cDsaTokenScore[] = { C_GE("M", 1),
                                                 C_LE("M", 65535),
                                                 C_EQ("n", 128),
-                                                C_IN("heads", "16 32 48 64"),
+                                                C_GE("heads", 1),
+                                                C_LE("heads", 64),
                                                 C_GE("window", 0),
                                                 C_GE("block_size", 1),
                                                 C_GE("seqs", 1),
@@ -1605,6 +1629,20 @@ static const RadConstraint cDsaTokenSelect[] = { C_GE("M", 1),
                                                  C_GE("window", 0),
                                                  C_GE("block_size", 1),
                                                  C_GE("seqs", 1) };
+/* NemoChonk's sparse attention (r4d_attn_mqa_sparse_h256.hip, r4d_quant_pow2_e4m3.hip). */
+static const RadConstraint cMqaSparseBf16[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
+                                                C_LE("heads", 64), C_EQ("head_dim", 256),
+                                                C_GE("block_size", 1), C_IN("dtype", "bf16"),
+                                                C_IN("kv_dtype", "bf16") };
+static const RadConstraint cMqaSparseFp8ds[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
+                                                 C_LE("heads", 64), C_EQ("head_dim", 256),
+                                                 C_GE("block_size", 1), C_IN("dtype", "bf16"),
+                                                 C_IN("kv_dtype", "fp8_ds") };
+static const RadConstraint cDsaQuantPow2[] = { C_GE("M", 1), C_GE("n", 1), C_LE("n", 4096),
+                                               C_IN("dtype", "bf16") };
+static const RadConstraint cKvStoreFp8ds[] = { C_GE("M", 1), C_GE("head_dim", 128),
+                                               C_LE("head_dim", 4096), C_DIV("head_dim", 128),
+                                               C_GE("block_size", 1) };
 static const RadConstraint cMlaAttnSparseI8[] = { C_GE("M", 1),
                                                   C_LE("M", 65535),
                                                   C_EQ("latent_dim", 512),
@@ -3053,7 +3091,7 @@ ROW_DEV_NOTUNE("dsa_index_store_fp8", "dsa_index_store", "attn",
     R4D_PRIO_ONLY, cDsaIndexStore, r4d_rad_dsa_index_store, nullptr, nullptr, nullptr, r4d_shape_dsa_index_store),
 ROW_DEV_NOTUNE("dsa_token_score_fp8", "dsa_token_score", "attn",
     "weighted FP8 token indexer scoring",
-    "heads in {16,32,48,64}, n=128; causal remote range before window",
+    "heads 1..64 (padded to a multiple of 16 with zero gates), n=128; causal remote range before window",
     "fp8_e4m3 q & paged u8 cache, f32/bf16 scales & gates, f32 score",
     R4D_PRIO_ONLY, cDsaTokenScore, r4d_rad_dsa_token_score, nullptr, nullptr, nullptr, r4d_shape_dsa_token_score),
 ROW_DEV_NOTUNE("dsa_token_select_i32", "dsa_token_select", "attn",
@@ -3061,6 +3099,26 @@ ROW_DEV_NOTUNE("dsa_token_select_i32", "dsa_token_select", "attn",
     "topk>=1, window>=0, block_size>=1; causal remote union window",
     "f32 scores, i32 tables & positions, i32 slots & length",
     R4D_PRIO_ONLY, cDsaTokenSelect, r4d_rad_dsa_token_select, nullptr, nullptr, nullptr, r4d_shape_dsa_token_select),
+ROW_DEV_NOTUNE("mqa_attn_sparse_h256_bf16", "mqa_attn_sparse", "attn",
+    "sparse MQA over per-row token slots, distinct K and V, no positions: 16 heads a workgroup on WMMA over 16-key LDS tiles; split over the slot list at <= 16 rows",
+    "head_dim=256, one K/V head [K | V] (kv_store at n_head_kv 1), heads 1..64, block_size>=1",
+    "bf16 q, cache & out, i32 slots & length; f32 online softmax, p rounded to bf16 before PV",
+    R4D_PRIO_ONLY, cMqaSparseBf16, r4d_rad_mqa_attn_sparse_h256, r4d_rad_mqa_attn_sparse_h256_scratch, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse", "attn",
+    "the same over kv_store_fp8ds's 528-byte rows, dequantised exactly into the bf16 tile as staged",
+    "head_dim=256, kv_dtype=fp8_ds [K e4m3 | V e4m3 | 4 f32 scales], heads 1..64, block_size>=1",
+    "bf16 q & out, u8 cache, i32 slots & length; f32 online softmax, p rounded to bf16 before PV",
+    R4D_PRIO_ONLY, cMqaSparseFp8ds, r4d_rad_mqa_attn_sparse_h256, r4d_rad_mqa_attn_sparse_h256_scratch, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("dsa_quant_pow2_e4m3", "dsa_quant", "attn",
+    "rows to E4M3 at one power-of-two f32 scale a row, no transform: a wave a row",
+    "n 1..4096; x [R, n] or [rows, k n] read as k rows",
+    "bf16 x, fp8_e4m3 codes, f32 scale; libref's bytes",
+    R4D_PRIO_ONLY, cDsaQuantPow2, r4d_rad_dsa_quant_pow2, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("kv_store_fp8ds", "kv_store_fp8ds", "attn",
+    "one K/V head into the FP8 row at a power-of-two scale per 128-wide group: a workgroup a token, a wave a group",
+    "head_dim a multiple of 128 up to 4096; cache [pages, 1, block_size, >= 2 head_dim + 8 head_dim / 128]; a negative or out-of-range slot stores nothing",
+    "bf16/f16/f32 k & v, i32/i64 slot mapping, u8 cache; libref's bytes",
+    R4D_PRIO_ONLY, cKvStoreFp8ds, r4d_rad_kv_store_fp8ds, nullptr, nullptr, nullptr, nullptr),
 ROW_DEV_NOTUNE("mla_attn_sparse_i8", "mla_attn_sparse", "attn",
     "sparse causal absorbed MLA attention over int8 KV",
     "heads 1..64, latent_dim=512, rope_dim in {0,64}, block_size 1..256, kv_dtype=i8",
@@ -4467,6 +4525,21 @@ ROW_DEV_NOTUNE("gdn_chunk_scan_k128_v128_c64_bf16", "gdn_chunk_scan", "gdn",
     "bf16 q/k/v/A, fp32 gate/beta, bf16 out; the state cache is f32 or f16",
     R4D_PRIO_ONLY, cGdnChunkScan, r4d_rad_gdn_chunk_scan),
 
+/* NemoChonk's gated DeltaProduct. Both keep the state's products in f32 terms (the chunk kernel's
+ * matrix-core operands are exact bf16 inputs or f32 split as a bf16 pair), so they match libref
+ * to summation order rather than to FLA's bf16 chunk precision; tests/gdp_device_test.cpp. */
+ROW_DEV_NOTUNE("gdp_update_k128_bf16", "gdp_update", "gdn",
+    "gated DeltaProduct a token at a time: decay once, householder delta steps, one read; one wave a 32-row state slice in registers",
+    "head_k 128, head_v a multiple of 32 up to 128, householder 1..4, prefill and verify (one state a candidate)",
+    "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state, f32 arithmetic",
+    R4D_PRIO_ONLY, cGdpUpdate, r4d_rad_gdp_update),
+
+ROW_DEV_NOTUNE("gdp_chunk_k128_c64_bf16", "gdp_chunk", "gdn",
+    "gated DeltaProduct prefill in the chunked WY form: Gram and state products on WMMA, forward substitution and output sums in f32",
+    "head_k 128, head_v a multiple of 32 up to 128, householder 2..4, blocks of 64 steps (any `chunk` is served), varlen",
+    "bf16 q/k/v/a/b and out, f32 A_log/dt_bias, f32 state; the state's WMMA products as bf16 hi + lo pairs",
+    R4D_PRIO_ONLY, cGdpChunk, r4d_rad_gdp_chunk),
+
 ROW_DEV_NOTUNE("gdn_kkt_solve_k128_c64_bf16", "gdn_kkt_solve", "gdn",
     "gdn chunk preamble: A = (I + strict_lower(diag(beta) K K^T e^dg))^-1, gram never in HBM",
     "head_k 128, chunk 64, varlen; one gram per k head, applied to every v head of the group",
@@ -5091,6 +5164,24 @@ ROW_DEV_NOTUNE("scale_rows_bf16", "scale_rows", "elem",
     "any M and n; the scalar stream is [M] or [M, 1]",
     "bf16 in and out, fp32 arithmetic",
     R4D_PRIO_ONLY, cScaleRows, r4d_rad_scale_rows, nullptr, nullptr, nullptr, r4d_shape_scale_rows),
+
+ROW_DEV_NOTUNE("relu2_clamped_bf16", "relu2_clamped", "elem",
+    "Mistral's clamped_relu2: max(limit tanh(x / limit), 0)^2, with `round` the clamp rounded to bf16 before the square (NemoChonk's routed experts), else one rounding (its shared expert and dense FFN)",
+    "any M and n, each operand at its own row pitch; eight columns a thread at 16-byte pitches and bases, else one; a flat grid-stride launch, so a routed step's 10 x tokens rows need no second form",
+    "bf16 in and out, f32 arithmetic (device tanhf: within one bf16 ulp of libref's)",
+    R4D_PRIO_ONLY, cRelu2Clamped, r4d_rad_relu2_clamped, nullptr, nullptr, nullptr, r4d_shape_unary),
+
+ROW_DEV_NOTUNE("wres_read_bf16", "wres_read", "norm",
+    "NemoChonk's wide-residual read port: y = sum_k round(sigmoid(r_k)) s_k over the packed streams, f32 sum in stream order, one rounding",
+    "any M and n, streams 1..8; the logits f32 or bf16, read by every thread; eight columns a thread at 16-byte pitches",
+    "bf16 streams and output, f32 or bf16 logits, f32 arithmetic",
+    R4D_PRIO_ONLY, cWres, r4d_rad_wres_read, nullptr, nullptr, nullptr, r4d_shape_wres_read),
+
+ROW_DEV_NOTUNE("wres_write_bf16", "wres_write", "norm",
+    "NemoChonk's wide-residual write port, in place: s_k = round(round(s_k gamma_k) + U beta_k), U = u or round(u + u2), the coefficients from the write and retention logits rounded to bf16",
+    "any M and n, streams 1..8, optional u2; eight columns a thread at 16-byte pitches",
+    "bf16 branch outputs and streams, f32 or bf16 logits, f32 arithmetic",
+    R4D_PRIO_ONLY, cWres, r4d_rad_wres_write, nullptr, nullptr, nullptr, r4d_shape_wres_write),
 
 ROW_DEV("router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
     "the router GEMM, its top-k and the stable counting sort in one launch -- the last workgroup of the GEMM ranks -- and optionally the shared expert's one-column gate beside it",

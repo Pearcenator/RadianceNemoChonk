@@ -684,4 +684,22 @@ extern "C" int r4d_shape_moe_gemm_i8_gated(const RadParam* p, int n_p, int opera
     };
     R4D_PICK(l);
 }
+
+/* NemoChonk's wide residual (r4d_nemochonk_elem_bf16.hip), as libref describes it (ref_shapes.cpp):
+ * the streams [M, streams n] and one logit a stream for each of the port's weights. */
+extern "C" int r4d_shape_wres_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams", 3);
+    if (M <= 0 || n <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, s * n), opd((uint32_t)RAD_F32, s), opd(D, M, n) };
+    R4D_PICK(l);
+}
+extern "C" int r4d_shape_wres_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams", 3);
+    if (M <= 0 || n <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, n), opd((uint32_t)RAD_F32, s),
+                             opd((uint32_t)RAD_F32, s), opd(D, M, s * n) };
+    R4D_PICK(l);
+}
 #undef R4D_PICK

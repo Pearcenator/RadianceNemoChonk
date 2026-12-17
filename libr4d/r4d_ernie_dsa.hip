@@ -1,6 +1,7 @@
 /* r4d_ernie_dsa.hip -- ERNIE-5.5 D-layer token-level Lightning Indexer & sparse Absorbed MLA:
  *   - r4d_rad_dsa_index_store: scatter token-level FP8 keys + F32 scales into paged U8 KV cache
- *   - r4d_rad_dsa_token_score: 16/32/48/64-head FP8 WMMA scoring over causal remote tokens
+ *   - r4d_rad_dsa_token_score: 1..64-head FP8 WMMA scoring over causal remote tokens (heads padded
+ *     to a multiple of 16 with zero queries and gates: NemoChonk's indexer has 4)
  *   - r4d_rad_dsa_token_select: deterministic 4-pass radix top-k union local window -> slots
  *   - r4d_rad_mla_attn_sparse (+ scratch): sparse latent MQA over physical slots + optional rope/sink
  *     (a prefill chunk at 64 heads: the WMMA form of r4d_latent_mqa_wmma.h)
@@ -83,6 +84,7 @@ struct TokenScoreMeta {
     long qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
     int  rows, cols, seqs, pages, bs, window, row0;
     float norm;
+    int  h;       /* live heads; HEADS - h padding heads score zero */
     int  kiter;   /* key tiles a block */
 };
 
@@ -140,14 +142,18 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
         return;
     }
 
+    /* A padding head (h >= m.h) has a zero query and a zero coefficient: relu(0) * 0 adds an
+     * exact zero to every key's sum. */
     if (tid < HEADS)
-        coeffs[tid] = qs[(long)r * m.qsr + (long)tid * m.qsc] *
-                      gate[(long)r * m.gr + (long)tid * m.gc];
+        coeffs[tid] = tid < m.h ? qs[(long)r * m.qsr + (long)tid * m.qsc] *
+                                      gate[(long)r * m.gr + (long)tid * m.gc]
+                                : 0.0f;
 
     for (int j = tid; j < HEADS * 32; j += kThreads) {
         const int h = j >> 5;
         const int d = (j & 31) * 4;
-        *(uint32_t*)(qa + h * 136 + d) = bytes4(q + (long)r * m.qr + (long)h * m.qh + d);
+        *(uint32_t*)(qa + h * 136 + d) =
+            h < m.h ? bytes4(q + (long)r * m.qr + (long)h * m.qh + d) : 0u;
     }
 
     for (int t0 = tb; t0 < tend; t0 += kScoreKeys) {
@@ -743,8 +749,8 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
         qs.stride[0] *= h;
     }
 
-    if (M_t < 1 || M_b < 1 || M_p < 1 || M_p > 65535 || n != 128 ||
-        (h != 16 && h != 32 && h != 48 && h != 64) || win < 0 || bs < 1 || seqs_p < 1)
+    if (M_t < 1 || M_b < 1 || M_p < 1 || M_p > 65535 || n != 128 || h < 1 || h > 64 || win < 0 ||
+        bs < 1 || seqs_p < 1)
         return R4D_NO(RAD_E_SHAPE);
     if (!is_f8e4m3(&q) || !is_f32(&qs) || !is_f32(&gate) || !is_u8(&cache) ||
         !is_i32(&bt) || !is_i32(&pos) || !is_i32(&cu) || !is_f32(&out))
@@ -797,7 +803,7 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
         (long)gate.stride[0], (long)gate.stride[1], (long)cache.stride[0], (long)cache.stride[2],
         (long)bt.stride[0], (long)bt.stride[1], (long)cu.stride[0], (long)pos.stride[0],
         (long)out.stride[0], (int)rows, (int)out.shape[1], (int)bt.shape[0], (int)cache.shape[0],
-        (int)bs, (int)win, (int)row0, norm, 1
+        (int)bs, (int)win, (int)row0, norm, (int)h, 1
     };
     /* A prefill chunk: 16 tiles a block, so the row's queries are staged once a 512 keys. */
     if (rows >= 64) m.kiter = 16;
@@ -823,9 +829,9 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
         return TOKEN_SCORE_LAUNCH(HH, 2);                                                        \
     } while (0)
 
-    if (h == 16) TOKEN_SCORE_TILES(16);
-    if (h == 32) TOKEN_SCORE_TILES(32);
-    if (h == 48) TOKEN_SCORE_TILES(48);
+    if (h <= 16) TOKEN_SCORE_TILES(16);
+    if (h <= 32) TOKEN_SCORE_TILES(32);
+    if (h <= 48) TOKEN_SCORE_TILES(48);
     TOKEN_SCORE_TILES(64);
 #undef TOKEN_SCORE_TILES
 #undef TOKEN_SCORE_LAUNCH
