@@ -9,4 +9,10 @@ set -euo pipefail
 bin="$1"; shift
 cfg="$(mktemp "${TMPDIR:-/tmp}/radiance.XXXXXX.yaml")"
 "$(dirname "$bin")/rad-yaml" "$@" > "$cfg"
+# RADIANCE_PLUGIN_OPTIONS: the model's plugin-options (a YAML flow mapping, e.g.
+# '{ mistrallarge5: { draft-vocab: /models/x/draft-vocab.txt } }'), which no flag spells. The file
+# holds one model, written last, so the key lands under it; the server checks it on load.
+if [ -n "${RADIANCE_PLUGIN_OPTIONS:-}" ]; then
+    printf '    plugin-options: %s\n' "$RADIANCE_PLUGIN_OPTIONS" >> "$cfg"
+fi
 exec "$bin" --config "$cfg"
