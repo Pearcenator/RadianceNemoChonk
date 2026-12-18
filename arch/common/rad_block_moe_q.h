@@ -756,6 +756,7 @@ struct MoeQ {
     std::vector<rad_weight> ct_parts;
     /* Both bf16 and GGUF-block experts read the bf16 activation, whole on their rank. */
     bool act_bf16() const { return c.expert_bf16 || c.expert_ggml; }
+    bool calib_bf16() const { return act_bf16() || c.expert_mx != 0; }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                  const Wire& wire, const Src& src, bool fold = false, bool add_out = true,
@@ -1925,7 +1926,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     for (const Cohort& co : cohorts) {
         if ((!a8 && gin_g != RAD_SCALE_GROUP && co.s[0].f != 8) ||
             (dn_g != RAD_SCALE_GROUP && co.s[1].f != 8) ||
-            (c.calib && (gin_g != RAD_SCALE_GROUP || dn_g != RAD_SCALE_GROUP))) {
+            (c.calib && !calib_bf16() && (gin_g != RAD_SCALE_GROUP || dn_g != RAD_SCALE_GROUP))) {
             fprintf(stderr, "radiance: layer %d's routed activations are quantised at one scale a "
                             "%lld (gate_up) and %lld (down) of K, which only MXFP4 experts read, "
                             "outside calibration\n", l, (long long)gin_g, (long long)dn_g);
@@ -2202,7 +2203,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         /* bf16 experts read the model's activation and the tap sums that; quantised ones read
          * codes, rotated when the plane is; the files record which. */
         gram_domain = rot ? (uint32_t)RAD_SCALE_GROUP : 0u;
-        if (act_bf16()) {
+        if (calib_bf16()) {
             op_gram_gu = rw(b, RAD_OP(b, "gram_accum",
                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
                                           RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16")),
@@ -2235,7 +2236,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * Transient: it is copied to the host before the next op is issued. */
         b_gram_dne = decl_b(b, nm.f("blk.%d.gram_dn_experts", l), RAD_F32,
                             {c.n_expert * c.n_ff_exp, c.n_ff_exp});
-        if (act_bf16())
+        if (calib_bf16())
             op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
                                 RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
                                            RAD_INT("n", c.n_ff_exp),
@@ -2858,7 +2859,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             rad_memset_async(rad_buf_ptr(c_, b_gram_dn), 0,
                              c.n_ff_exp * c.n_ff_exp * 4, rad_stream(c_));
         }
-        if (act_bf16()) {
+        if (calib_bf16()) {
             RAD_ISSUE_N(c_, op_gram_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE,
                         brows(b_gram_gu, g.n_embd));
             RAD_ISSUE_N(c_, op_gram_dn, rows * k, brows(w.eff.x, rows * k), RAD_NONE,
@@ -2982,7 +2983,7 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, const std::vector<int32_t>& off
     for (int64_t e = 0; e < ne; ++e) {
         const int64_t r0 = off[(size_t)e], n = off[(size_t)e + 1] - r0;
         if (n <= 0) continue;
-        if (act_bf16())
+        if (calib_bf16())
             RAD_ISSUE_N(c_, op_gram_dne, n, brow_slice(w.eff.x, r0, n, K), RAD_NONE,
                         brow_slice(b_gram_dne, e * K, K, K));
         else
@@ -3004,7 +3005,7 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, const std::vector<int32_t>& off
  * them, is unaffected). */
 inline void MoeQ::calib_rows_pass(RadCtx* c_, int64_t r0, int64_t rows, int64_t live) const {
     const int64_t E = g.n_embd, K = c.n_ff_exp;
-    if (act_bf16()) {
+    if (calib_bf16()) {
         rows_gu.offer_bf16(c_, w.h.x, r0, rows, E, E);
         rows_dn.offer_bf16(c_, w.eff.x, 0, live, K, K);
     } else {
@@ -3034,7 +3035,7 @@ inline void MoeQ::calib_rows_experts(RadCtx* c_, const std::vector<int32_t>& off
         for (CalibRows& r : rows_e_gu) r.failed = true;
         return;
     }
-    const bool bf16 = act_bf16();
+    const bool bf16 = calib_bf16();
     const uint8_t* hx = bf16 ? static_cast<const uint8_t*>(rad_buf_ptr(c_, w.h.x)) : nullptr;
     const uint8_t* ex = bf16 ? static_cast<const uint8_t*>(rad_buf_ptr(c_, w.eff.x)) : nullptr;
     const ActQ& hq = c.expert_rot ? w.hr : w.h;
