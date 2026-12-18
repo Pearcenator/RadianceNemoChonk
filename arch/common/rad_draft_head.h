@@ -40,14 +40,18 @@ struct DraftTopK {
         sharded     = is_sharded;
         pair_always = false;
         merge_topk  = true;
-        if (ids && !sharded) return RAD_E_INVAL;
-        op_topk = sharded && ids
-            ? rw(b, RAD_OP(b, "row_topk",
-                    RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", n_cols),
-                               RAD_INT("R", R), RAD_STR("dtype", dtype)),
-                    RAD_NOWEIGHTS),
-                 { dlog, ids }, { idx, val, pair })
-            : sharded
+        /* `ids`: the columns are a shortlist's token ids (row_topk's ids table), not vocab_off on;
+         * split, the pairs carry them to the merge. */
+        if (ids) {
+            const rad_op op = RAD_OP(b, "row_topk",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", n_cols),
+                                                RAD_INT("R", R), RAD_STR("dtype", dtype)),
+                                     RAD_NOWEIGHTS);
+            op_topk = sharded ? rw(b, op, { dlog, ids }, { idx, val, pair })
+                              : rw(b, op, { dlog, ids }, { idx, val });
+            return op_topk ? RAD_OK : RAD_E_INVAL;
+        }
+        op_topk = sharded
             ? rw(b, RAD_OP(b, "row_topk",
                     RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("N", n_cols),
                                RAD_INT("R", R), RAD_INT("vocab_off", g.vocab_off),
@@ -146,7 +150,7 @@ struct DraftTopK {
                    rad_buf pair) const {
         if (ids)
             RAD_ISSUE_N(c, op_topk, S, brows(dlog, S), brows(idx, S), brows(val, S),
-                        brows(pair, S), RAD_B(ids));
+                        sharded ? brows(pair, S) : RAD_NONE, RAD_B(ids));
         else if (sharded || pair_always)
             RAD_ISSUE_N(c, op_topk, S, brows(dlog, S), brows(idx, S), brows(val, S),
                         brows(pair, S));

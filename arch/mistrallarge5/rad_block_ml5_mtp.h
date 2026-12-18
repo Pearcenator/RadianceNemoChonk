@@ -252,9 +252,8 @@ struct Ml5Mtp {
             dgath = decl_b(b, nm.f("dgath"), RAD_F32, { S, g.world * 2 * R });
             if (!dpair || !dgath) return RAD_E_INVAL;
         }
-        /* The shortlist head's columns are its ids' (row_topk's `ids`); it needs the sharded form,
-         * whose pairs carry the ids to the merge. */
-        if (sl_head && !split) return RAD_E_UNSUPPORTED;
+        /* The shortlist head's columns are its ids' (row_topk's `ids`): the top-k reports them, and
+         * split, its pairs carry them to the merge. */
         topk.ids = sl_ids;
         RAD_ARCH_TRY(topk.declare_merge(b, g, S, sl_head ? (int64_t)w.vocab.size() : g.n_vocab, R,
                                         "f32", "f32", split, sl_head ? sl_logits : w.logits,
