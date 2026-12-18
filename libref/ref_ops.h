@@ -507,6 +507,7 @@ REF_OP_DECL(ref_swiglu_clamped_had_quant_i8g);
 /* NemoChonk's wide residual (ref_wres.cpp) */
 REF_OP_DECL(ref_wres_read);
 REF_OP_DECL(ref_wres_write);
+REF_OP_DECL(ref_wres_write_read_rmsnorm);
 
 #undef REF_OP_DECL
 

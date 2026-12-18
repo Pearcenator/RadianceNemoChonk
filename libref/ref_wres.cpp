@@ -33,6 +33,7 @@
 #include "ref_ops.h"
 
 #include <cmath>
+#include <vector>
 
 using namespace ref;
 
@@ -116,6 +117,129 @@ int ref_wres_write(const RadArgs* a, RadStream) {
                 const float add = uv * beta[k];
                 stt(s, o, kept + add);
             }
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ wres_write_read_rmsnorm */
+/* A junction of the wide residual in one pass: the write port that closes one block (optional),
+ * then the read port(s) that open the next, each followed by its RMSNorm.
+ *
+ *   write   wres_write's arithmetic, in place, when `u` is present
+ *   read    for port p (one, or two with r2/g2/y2): x = round(sum_k a_k S_k), wres_read's sum
+ *   norm    y_p = round((x * s) * g_p), s = 1 / sqrt(ss / n + eps)
+ *
+ * Every rounding is the unfused chain's (wres_write, wres_read into bf16, rmsnorm without wadd)
+ * except one: the order of ss = sum x_i^2. rmsnorm sums it sequentially along the row; this op
+ * fixes an order a workgroup can reproduce bit for bit (rad_wres_ss below), so every
+ * plugin agrees exactly. The two orders differ by a few f32 ulps of ss, i.e. a rare one-ulp
+ * change of a bf16 output. */
+namespace {
+
+/* ss over one row's port values, in the op's order: 1024 lanes; lane j sums, in f32 starting from
+ * 0, the squares of the chunks c = j, j + 1024, j + 2048, ... of eight columns (8c .. 8c + 7, cut
+ * at n), column by column; then the lanes combine as an xor butterfly with offsets 512, 256, ...,
+ * 2, 1 (lane j adds lane j ^ off), whose lane 0 is ss. A row of at most 8192 gives a lane at most
+ * one chunk, and a lane with none holds +0, which the butterfly adds exactly. */
+constexpr int kSsLanes = 1024, kSsChunk = 8;
+
+float wres_ss(const float* x, int64_t n) {
+    std::vector<float> p((size_t)kSsLanes, 0.0f), q((size_t)kSsLanes);
+    for (int64_t c = 0; c * kSsChunk < n; ++c) {
+        float& acc = p[c % kSsLanes];
+        for (int64_t i = c * kSsChunk; i < (c + 1) * kSsChunk && i < n; ++i) {
+            const float sq = x[i] * x[i];
+            acc = acc + sq;
+        }
+    }
+    for (int off = kSsLanes / 2; off >= 1; off /= 2) {
+        for (int j = 0; j < kSsLanes; ++j) q[j] = p[j] + p[j ^ off];
+        for (int j = 0; j < kSsLanes; ++j) p[j] = q[j];
+    }
+    return p[0];
+}
+
+}  // namespace
+
+int ref_wres_write_read_rmsnorm(const RadArgs* a, RadStream) {
+    /* 0 u?, 1 u2?, 2 w?, 3 ret?, 4 s, 5 r, 6 g, 7 y, 8 r2?, 9 g2?, 10 y2? */
+    if (!a || a->n_t < 8 || !t_in(a, 4) || !t_in(a, 5) || !t_in(a, 6) || !t_in(a, 7))
+        return RAD_E_INVAL;
+    const RadTensor* u  = t_in(a, 0);
+    const RadTensor* u2 = t_in(a, 1);
+    const RadTensor* wl = t_in(a, 2);
+    const RadTensor* rl = t_in(a, 3);
+    const RadTensor* s  = &a->t[4];
+    const RadTensor* rp[2] = { &a->t[5], a->n_t > 8 ? t_in(a, 8) : nullptr };
+    const RadTensor* gp[2] = { &a->t[6], a->n_t > 9 ? t_in(a, 9) : nullptr };
+    const RadTensor* yp[2] = { &a->t[7], a->n_t > 10 ? t_in(a, 10) : nullptr };
+    /* A write needs both of its logits; a second port all three of its operands; u2 needs u. */
+    if ((u != nullptr) != (wl != nullptr) || (u != nullptr) != (rl != nullptr) || (u2 && !u))
+        return RAD_E_INVAL;
+    if ((rp[1] != nullptr) != (gp[1] != nullptr) || (rp[1] != nullptr) != (yp[1] != nullptr))
+        return RAD_E_INVAL;
+    const int ports = rp[1] ? 2 : 1;
+    const int64_t n = p_int(a, "n", 0), ns = p_int(a, "streams", 0);
+    const float eps = p_f32(a, "eps", -1.0f);
+    if (n <= 0 || ns < 1 || ns > kMaxStreams) return RAD_E_SHAPE;
+    if (!(eps >= 0.0f)) return RAD_E_INVAL;
+    const float mf = p_f32(a, "max_forget", -1.0f);
+    if (u && !(mf >= 0.0f && mf <= 1.0f)) return RAD_E_INVAL;
+    const int64_t hn = ns * n;
+    const int64_t rows = rows_of(yp[0], n);
+    if (rows <= 0 || numel(s) < rows * hn) return RAD_E_SHAPE;
+    if (u && (numel(u) < rows * n || numel(wl) < ns || numel(rl) < ns)) return RAD_E_SHAPE;
+    if (u2 && numel(u2) < rows * n) return RAD_E_SHAPE;
+    for (int p = 0; p < ports; ++p)
+        if (numel(rp[p]) < ns || numel(gp[p]) < n || numel(yp[p]) < rows * n) return RAD_E_SHAPE;
+
+    float beta[kMaxStreams] = {}, gamma[kMaxStreams] = {}, f[2][kMaxStreams] = {};
+    if (u) {
+        const int64_t ws = laststride(wl), qs = laststride(rl);
+        for (int64_t k = 0; k < ns; ++k) {
+            beta[k] = round_dt(s->dtype, 2.0f * act_sigmoid(ldt(wl, k * ws)));
+            const float fg = mf * act_sigmoid(-ldt(rl, k * qs));
+            gamma[k] = round_dt(s->dtype, 1.0f - fg);
+        }
+    }
+    for (int p = 0; p < ports; ++p) {
+        const int64_t rs = laststride(rp[p]);
+        for (int64_t k = 0; k < ns; ++k)
+            f[p][k] = round_dt(s->dtype, act_sigmoid(ldt(rp[p], k * rs)));
+    }
+
+    REF_PAR_FOR(rows * hn)
+    for (int64_t m = 0; m < rows; ++m) {
+        const int64_t sb = rowoff(s, m, hn), ss = laststride(s);
+        if (u) {
+            const int64_t ub = rowoff(u, m, n), us = laststride(u);
+            const int64_t vb = u2 ? rowoff(u2, m, n) : 0, vs = u2 ? laststride(u2) : 1;
+            for (int64_t i = 0; i < n; ++i) {
+                float uv = ldt(u, ub + i * us);
+                if (u2) uv = round_dt(u->dtype, uv + ldt(u2, vb + i * vs));
+                for (int64_t k = 0; k < ns; ++k) {
+                    const int64_t o = sb + (k * n + i) * ss;
+                    const float kept = round_dt(s->dtype, ldt(s, o) * gamma[k]);
+                    const float add = uv * beta[k];
+                    stt(s, o, kept + add);
+                }
+            }
+        }
+        std::vector<float> x((size_t)n);
+        for (int p = 0; p < ports; ++p) {
+            const RadTensor* y = yp[p];
+            for (int64_t i = 0; i < n; ++i) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < ns; ++k) {
+                    const float prod = f[p][k] * ldt(s, sb + (k * n + i) * ss);
+                    acc = acc + prod;
+                }
+                x[(size_t)i] = round_dt(y->dtype, acc);
+            }
+            const float sc = 1.0f / std::sqrt(wres_ss(x.data(), n) / (float)n + eps);
+            const int64_t yb = rowoff(y, m, n), ys = laststride(y), gs = laststride(gp[p]);
+            for (int64_t i = 0; i < n; ++i) stt(y, yb + i * ys, x[(size_t)i] * sc * ldt(gp[p], i * gs));
         }
     }
     return RAD_OK;

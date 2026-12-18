@@ -1542,6 +1542,11 @@ static const RadConstraint cRelu2Clamped[] = {
 static const RadConstraint cWres[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
 };
+/* n <= 8192: a thread a row's eight-column chunk, up to 1024 threads a workgroup. */
+static const RadConstraint cWresWrn[] = {
+    C_GE("M", 1), C_GE("n", 1), C_LE("n", 8192), C_GE("streams", 1), C_LE("streams", 8),
+    C_IN("dtype", "bf16"),
+};
 /* The gated residual. `n <= 7552` and `hc <= 4` bound hc*n at 30208, inside the 30576 bf16
  * elements kernel A can hold the normed row in after its 4384 bytes of static planes in 64 KiB
  * (kHcLdsMaxHN); no device fallback exists for a wider stream (libref is host domain). 7552 is the
@@ -5206,6 +5211,12 @@ ROW_DEV_NOTUNE("wres_write_bf16", "wres_write", "norm",
     "any M and n, streams 1..8, optional u2; eight columns a thread at 16-byte pitches",
     "bf16 branch outputs and streams, f32 or bf16 logits, f32 arithmetic",
     R4D_PRIO_ONLY, cWres, r4d_rad_wres_write, nullptr, nullptr, nullptr, r4d_shape_wres_write),
+
+ROW_DEV_NOTUNE("wres_write_read_rmsnorm_bf16", "wres_write_read_rmsnorm", "norm",
+    "a NemoChonk wide-residual junction in one pass: the write port (optional), then one or two read ports and their RMS norms, the streams read once",
+    "any M, n <= 8192, streams 1..8, the optional write, u2 and second port; one workgroup a row, a thread an eight-column chunk (16-byte loads at 16-byte pitches and bases, else one column at a time), the sum of squares as libref's 1024-lane butterfly",
+    "bf16 streams, branch outputs and outputs, f32 or bf16 logits, f32 gains, f32 arithmetic; the coefficients from libref's exp; bit-identical to libref",
+    R4D_PRIO_ONLY, cWresWrn, r4d_rad_wres_write_read_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_wres_write_read_rmsnorm),
 
 ROW_DEV("router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
     "the router GEMM, its top-k and the stable counting sort in one launch -- the last workgroup of the GEMM ranks -- and optionally the shared expert's one-column gate beside it",

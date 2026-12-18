@@ -43,6 +43,7 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `gdp_chunk_k128_c64_bf16` | the same over prefill rows in the chunked WY form, blocks of 64 steps: exact-operand Gram and state products on WMMA (raw bf16 q/k, f32 as a bf16 hi + lo pair), forward substitution and output sums in f32; 2-4 Householder steps |
 | `gdp_o_norm_bf16` | the GDP mixer's output gate in one pass: `o·silu(z)`, the RMS over each head's head_v (squares summed in libref's order from LDS), the f32 gain, one rounding; bit-identical to libref |
 | `ple_conv_w4_bf16` | `ple_conv` at 4 taps and dilation 1 (the GDP/KDA/RDA short convolution, optional residual): eight channels a thread over a 32-token tile at prefill, one a thread at decode, the rolling window (prefill and num_accepted layouts) from tile 0; silu through expf with libref's exact exp near a bf16 rounding boundary, so bit-identical to libref |
+| `wres_write_read_rmsnorm_bf16` | a NemoChonk wide-residual junction in one pass: the write port (optional), then one or two read ports and their RMS norms; one workgroup a row, one or two eight-column chunks a thread, the sum of squares as libref's 1024-lane butterfly and the coefficients from libref's exp, so bit-identical to libref |
 | `ar_oneshot_2rank_exact` | one-shot push all-reduce over P2P, exactly 2 ranks, exact bf16/fp16/fp32 |
 | `ar_oneshot_2rank_wht6` | the same handshake with a Walsh-Hadamard-rotated 6-bit wire payload (lossy) |
 | `gemm_bf16_nt_m16` | the M ≤ 16 band (the MoE router gate), forwarded to `gemm_bf16_nt_m64`; no kernel of its own |

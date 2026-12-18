@@ -205,8 +205,12 @@ TEST(mistrallarge5_reads_the_release_schedule) {
  * prompt) is lint-clean. The wide residual reads once per mixer, once per FFN, and once more for a
  * shortcut MoE's route (the router's input). The five blocks are 4 GDP and 1 SDSA mixer, and
  * 2 dense and 2 shortcut MoE FFNs: 5 + 4 + 2 = 11 reads, plus the final readout, 12. Writes are
- * one per mixer and one per FFN, 5 + 4 = 9. One hc_enter, and the two MoE writes take the shared
- * expert's output as `u2`. */
+ * one per mixer and one per FFN, 5 + 4 = 9. On this bf16 trunk each write and the reads after it
+ * are one junction (wres_write_read_rmsnorm): one in front of each mixer (5, the first with no
+ * write, the two shortcut blocks' with the route as a second port), one in front of each FFN (4)
+ * and the readout's (1), so 10 junctions carry the 12 ports and 9 writes, and no separate read,
+ * write or port norm is left. One hc_enter, and the two MoE writes take the shared expert's
+ * output as `u2`. */
 TEST(mistrallarge5_declares_and_steps_lint_clean) {
     Chonk f;
     for (int world : { 1, 2, 4 })
@@ -216,17 +220,30 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             const RadBuildCtx ctx = build_ctx(rank, world);
             REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
             CHECK(mistrallarge5::models[rank]->g.w_bf16);
-            CHECK_EQ(count_ops(b, "wres_read"), 12);
-            CHECK_EQ(count_ops(b, "wres_write"), 9);
+            CHECK_EQ(count_ops(b, "wres_read"), 0);
+            CHECK_EQ(count_ops(b, "wres_write"), 0);
+            CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm"), 10);
             CHECK_EQ(count_ops(b, "hc_enter"), 1);
             const int s = buf_named(b, "wres"), b2 = buf_named(b, "mistrallarge5_moe.shared_out");
-            REQUIRE(s != 0 && b2 != 0);
+            const int br = buf_named(b, "branch"), rt = buf_named(b, "route_normed");
+            REQUIRE(s != 0 && b2 != 0 && br != 0 && rt != 0);
             CHECK_EQ(b.bufs[(size_t)s - 1].d.shape[1], (int64_t)3 * 3072);
-            int u2 = 0;
+            int u2 = 0, writes = 0, second = 0, stream_writes = 0;
             for (const RecOp& o : b.ops)
-                if (o.op == "wres_write")
-                    for (rad_buf r : o.reads) u2 += r == (rad_buf)b2;
+                if (o.op == "wres_write_read_rmsnorm") {
+                    for (rad_buf r : o.reads) {
+                        u2 += r == (rad_buf)b2;
+                        writes += r == (rad_buf)br;
+                    }
+                    for (rad_buf w : o.writes) {
+                        second += w == (rad_buf)rt;
+                        stream_writes += w == (rad_buf)s;
+                    }
+                }
             CHECK_EQ(u2, 2);
+            CHECK_EQ(writes, 9);
+            CHECK_EQ(stream_writes, 9);
+            CHECK_EQ(second, 2);
             /* The dense FFN is replicated on every rank (NemoChonkDense), so its w1 output is the
              * full 12288-wide row, not a slice. */
             const int up = buf_named(b, "mistrallarge5_dense.up");
@@ -244,8 +261,9 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, world);
             CHECK_PASSES(b, v);
             const auto issued = issued_ops(b, *v[0]);
-            CHECK_EQ(count_issued(issued, "wres_read"), 12);
-            CHECK_EQ(count_issued(issued, "wres_write"), 9);
+            CHECK_EQ(count_issued(issued, "wres_read"), 0);
+            CHECK_EQ(count_issued(issued, "wres_write"), 0);
+            CHECK_EQ(count_issued(issued, "wres_write_read_rmsnorm"), 10);
             CHECK_EQ(count_issued(issued, "logits_gemm"), 1);
         }
 }
@@ -327,12 +345,13 @@ TEST(mistrallarge5_serves_an_iq8r_trunk) {
 }
 
 /* Every op the skeleton (with the placeholders) declares is in libref's vocabulary, so a CPU-only
- * engine could start it: the two wide-residual ops included. */
+ * engine could start it: the wide-residual ops included. */
 TEST(mistrallarge5_declares_on_librefs_vocabulary) {
     const std::set<std::string>& vocab = libref_vocab();
     if (vocab.empty()) ARTIFACT_MISSING("libref.so under $RADIANCE_HOME/kernels");
     CHECK(vocab.count("wres_read") == 1);
     CHECK(vocab.count("wres_write") == 1);
+    CHECK(vocab.count("wres_write_read_rmsnorm") == 1);
     Chonk f;
     for (int spec : { 0, 3 }) {
         RadBuilder b;
@@ -507,7 +526,8 @@ TEST(mistrallarge5_declares_and_steps_the_mtp_head) {
             CHECK_EQ(count_ops(b, "mqa_attn_sparse"), 2);
             CHECK_EQ(count_ops(b, "dsa_index_store"), 2);
             CHECK_EQ(count_ops(b, "logits_gemm"), 2);
-            CHECK_EQ(count_ops(b, "wres_read"), 12);   /* the head reads no wide residual */
+            /* The head reads no wide residual: the trunk's 10 junctions only. */
+            CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm"), 10);
             const std::set<std::string> src = sources(b);
             for (const char* n : {
                      "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_linear.weight", "mtp_norm.weight",
@@ -546,7 +566,7 @@ TEST(mistrallarge5_declares_and_steps_the_mtp_head) {
             CHECK_EQ(count_issued(issued_ops(b, *v[0]), "logits_gemm"), 1);
             for (size_t p = 1; p < 4; ++p) {
                 const auto is = issued_ops(b, *v[p]);
-                CHECK_EQ(count_issued(is, "wres_read"), 0);
+                CHECK_EQ(count_issued(is, "wres_write_read_rmsnorm"), 0);
                 CHECK_EQ(count_issued(is, "mqa_attn_sparse"), 1);
                 CHECK_EQ(count_issued(is, "logits_gemm"), 1);
                 CHECK_EQ(count_issued(is, "gather_rows"), p == 1 ? 3 : 0);

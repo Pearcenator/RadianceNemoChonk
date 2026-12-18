@@ -691,6 +691,7 @@ int     r4d_rad_scale_rows         (const RadArgs*, RadStream);
 int     r4d_rad_relu2_clamped      (const RadArgs*, RadStream);
 int     r4d_rad_wres_read          (const RadArgs*, RadStream);
 int     r4d_rad_wres_write         (const RadArgs*, RadStream);
+int     r4d_rad_wres_write_read_rmsnorm(const RadArgs*, RadStream);
 int64_t r4d_rad_moe_gather_scratch (const RadArgs*);
 
 /* -- quantisation, norms and the fusions (r4d_*quant*.hip, r4d_qk_norm_rope_gate.hip) -- */
@@ -1050,6 +1051,7 @@ int r4d_shape_moe_gather     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_scale_rows     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_wres_read      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_wres_write     (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_wres_write_read_rmsnorm(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_scale          (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_attn_paged_rel (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_quant_act_fp8      (const RadParam*, int, int operand, RadOpdDesc*);

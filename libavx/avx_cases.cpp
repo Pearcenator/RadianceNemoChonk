@@ -286,6 +286,14 @@ std::vector<Case> build_cases() {
             EB(4, 4 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
         add("wres_write", { HI("M", 4), HI("n", 3072), HI("streams", 3), HF("max_forget", 0.1),
                             HS("dtype", dt) }, EB(4, 8 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        /* The junction, every optional part present (write with u2, two ports); a ragged row
+         * past one 2048-column block of the sum-of-squares lanes, and the model's width. */
+        add("wres_write_read_rmsnorm", { HI("M", 5), HI("n", 2093), HI("streams", 3),
+                                         HF("max_forget", 0.1), HF("eps", 1e-5), HS("dtype", dt) },
+            EB(5, 13 * 2093, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
+        add("wres_write_read_rmsnorm", { HI("M", 4), HI("n", 3072), HI("streams", 3),
+                                         HF("max_forget", 0.1), HF("eps", 1e-5), HS("dtype", dt) },
+            EB(4, 13 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
         /* The model's own geometry: n 2560, four streams, the packed row 10240 wide. */
         add("raon_mhc_route", { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16"),
                                 HF("eps", 1e-5), HF("post_factor", 2.0) },

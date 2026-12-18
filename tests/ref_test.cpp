@@ -3380,7 +3380,7 @@ TEST(op_vocabulary) {
         /* Raon-1's multi-stream residual (Raon_mHC). */
         "raon_mhc_route", "raon_mhc_agg", "raon_mhc_mix",
         /* NemoChonk's wide residual: the read port and the write port with retention. */
-        "wres_read", "wres_write",
+        "wres_read", "wres_write", "wres_write_read_rmsnorm",
         /* The GEMMs and the gather over llama.cpp's native blocks (a GGUF's own block types). */
         "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml",
         /* ERNIE-5.5 HCA & VHA ops. */
@@ -5244,6 +5244,87 @@ TEST(op_wres) {
     CHECK_EQ(run("wres_write", A().t(U).tnull().t(W).t(W).t(S4).i("M", M).i("n", n)
                                    .i("streams", s).d("max_forget", 1.5).s("dtype", "f32")),
              RAD_E_INVAL);
+}
+
+/* wres_write_read_rmsnorm against the chain it fuses -- wres_write, then a port at a time
+ * wres_read and rmsnorm -- in bf16, with and without the write, one port and two: the streams
+ * byte-identical, every output within one bf16 ulp (the one allowed difference is the order of
+ * the norm's sum of squares), and nearly all of them identical. */
+TEST(op_wres_junction) {
+    const int64_t M = 3, n = 3001, s = 3, hn = s * n;
+    const double mf = 0.1, eps = 1e-5;
+    uint32_t seed = 77;
+    auto draw = [&](int64_t k, float sc) {
+        std::vector<float> v((size_t)k);
+        for (auto& x : v) x = sc * ((float)(lcg32(seed) % 20001) / 10000.0f - 1.0f);
+        return v;
+    };
+    const std::vector<float> st = draw(M * hn, 4.0f), uv = draw(M * n, 2.0f), u2v = draw(M * n, 2.0f);
+    const std::vector<float> g0 = draw(n, 1.5f), g1 = draw(n, 1.5f);
+    const std::vector<float> wl = { -1.1f, 0.2f, 0.9f }, ql = { 2.5f, 1.2f, -0.1f },
+                             r0 = { 9.0f, -1.3f, 0.4f }, r1 = { -0.4f, 0.4f, 1.2f };
+    auto ord = [](float f) {
+        const uint16_t h = f32_to_bf16(f);
+        return (h & 0x8000u) ? -(int64_t)(h & 0x7fffu) : (int64_t)h;
+    };
+    for (int write = 0; write < 2; ++write)
+        for (int ports = 1; ports <= 2; ++ports) {
+            T S1(RAD_BF16, { M, hn }), S2(RAD_BF16, { M, hn });
+            S1.f(st); S2.f(st);
+            T U(RAD_BF16, { M, n }), U2(RAD_BF16, { M, n });
+            U.f(uv); U2.f(u2v);
+            T W(RAD_F32, { s }), Q(RAD_F32, { s }), R0(RAD_F32, { s }), R1(RAD_F32, { s });
+            W.f(wl); Q.f(ql); R0.f(r0); R1.f(r1);
+            T G0(RAD_F32, { n }), G1(RAD_F32, { n });
+            G0.f(g0); G1.f(g1);
+            T RD(RAD_BF16, { M, n }), YA0(RAD_BF16, { M, n }), YA1(RAD_BF16, { M, n });
+            T YB0(RAD_BF16, { M, n }), YB1(RAD_BF16, { M, n });
+            /* The chain. */
+            if (write)
+                CHECK_OK(run("wres_write", A().t(U).t(U2).t(W).t(Q).t(S1).i("M", M).i("n", n)
+                                               .i("streams", s).d("max_forget", mf)
+                                               .s("dtype", "bf16")));
+            for (int p = 0; p < ports; ++p) {
+                CHECK_OK(run("wres_read", A().t(S1).t(p ? R1 : R0).t(RD).i("M", M).i("n", n)
+                                              .i("streams", s).s("dtype", "bf16")));
+                CHECK_OK(run("rmsnorm", A().t(RD).t(p ? G1 : G0).t(p ? YA1 : YA0).i("M", M)
+                                            .i("n", n).d("eps", eps).d("wadd", 0.0)
+                                            .s("dtype", "bf16")));
+            }
+            /* The junction. */
+            A a;
+            if (write) a.t(U).t(U2).t(W).t(Q);
+            else       a.tnull().tnull().tnull().tnull();
+            a.t(S2).t(R0).t(G0).t(YB0);
+            if (ports == 2) a.t(R1).t(G1).t(YB1);
+            a.i("M", M).i("n", n).i("streams", s).d("eps", eps).s("dtype", "bf16");
+            if (write) a.d("max_forget", mf);
+            CHECK_OK(run("wres_write_read_rmsnorm", a));
+            int64_t sdiff = 0, ydiff = 0, worst = 0;
+            for (int64_t i = 0; i < M * hn; ++i) sdiff += S1.at(i) != S2.at(i);
+            for (int p = 0; p < ports; ++p)
+                for (int64_t i = 0; i < M * n; ++i) {
+                    const int64_t d = std::llabs(ord((p ? YA1 : YA0).at(i)) - ord((p ? YB1 : YB0).at(i)));
+                    ydiff += d != 0;
+                    worst = std::max(worst, d);
+                }
+            CHECK_EQ(sdiff, 0);
+            CHECK(worst <= 1);
+            CHECK(ydiff * 100 <= M * n * ports);
+        }
+    /* Refusals: a write missing a logit, a second port missing its gain. */
+    {
+        T S(RAD_BF16, { 1, 3 * 8 }), U(RAD_BF16, { 1, 8 }), W(RAD_F32, { 3 }), R(RAD_F32, { 3 });
+        T G(RAD_F32, { 8 }), Y(RAD_BF16, { 1, 8 }), Y2(RAD_BF16, { 1, 8 });
+        CHECK_EQ(run("wres_write_read_rmsnorm",
+                     A().t(U).tnull().t(W).tnull().t(S).t(R).t(G).t(Y).i("M", 1).i("n", 8)
+                        .i("streams", 3).d("eps", 1e-5).d("max_forget", 0.1).s("dtype", "bf16")),
+                 RAD_E_INVAL);
+        CHECK_EQ(run("wres_write_read_rmsnorm",
+                     A().tnull().tnull().tnull().tnull().t(S).t(R).t(G).t(Y).t(R).tnull().t(Y2)
+                        .i("M", 1).i("n", 8).i("streams", 3).d("eps", 1e-5).s("dtype", "bf16")),
+                 RAD_E_INVAL);
+    }
 }
 
 /* Gemma's gated FFN, on paper: silu_mul's fused layout (gate the first half, up the second) but the
@@ -15335,6 +15416,9 @@ std::vector<Geo> geometries() {
         G("wres_read", "M", 3, a.i("M", R).i("n", 8).i("streams", 3).s("dtype", "f32")),
         G("wres_write", "M", 3, a.i("M", R).i("n", 8).i("streams", 3).d("max_forget", 0.1)
                                  .s("dtype", "f32")),
+        G("wres_write_read_rmsnorm", "M", 3, a.i("M", R).i("n", 8).i("streams", 3)
+                                              .d("max_forget", 0.1).d("eps", 1e-5)
+                                              .s("dtype", "f32")),
         G("lili_walk", "M", 2, a.i("M", R).i("steps", 3).i("k", 2).i("n", 8).s("dtype", "f32")
                                 .d("eps", 1e-4).d("scale", 8.0)),
         G("layernorm", "M", 3, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "f32")),

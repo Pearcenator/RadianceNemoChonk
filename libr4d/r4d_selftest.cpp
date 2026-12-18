@@ -23239,6 +23239,143 @@ static void nemochonk_moe_chain(const Plugin& pl, int64_t Tk, bool check, int it
     dfree_all();
 }
 
+/* wres_write_read_rmsnorm_bf16: a junction (the write when `write`, u2 when `u2`, one or two read
+ * ports) against libref on the same bytes, held to bit identity: the streams written and every
+ * port's output, the padding past each row untouched. With `iters`, the fused launch is timed
+ * against the chain it replaced on the card -- wres_write_bf16, then per port wres_read_bf16 and
+ * rmsnorm_bf16 (the libgeneric row the norm resolved to) -- over the same operands. */
+static void wres_wrn_check(const Plugin& pl, int64_t M, int64_t n, int64_t ns, bool write, bool u2,
+                           int ports, int64_t pad, int iters = 0) {
+    const std::string nm = fmt("wres_write_read_rmsnorm_bf16 M=%lld n=%lld streams=%lld write=%d "
+                               "u2=%d ports=%d pad=%lld", (long long)M, (long long)n,
+                               (long long)ns, (int)write, (int)u2, ports, (long long)pad);
+    const RadKernelInfo* r = find(pl, "wres_write_read_rmsnorm_bf16");
+    const RadKernelInfo* oracle = find_libref_row("wres_write_read_rmsnorm");
+    if (!r || !oracle) { ok(nm.c_str(), false, "row or libref absent"); return; }
+    const int64_t sld = ns * n + pad, uld = n + pad, yld = n + 2 * pad;
+    std::vector<uint16_t> s((size_t)(M * sld), 0x7fc1), u((size_t)(M * uld), 0x7fc1),
+        v((size_t)(M * uld), 0x7fc1);
+    nc_elem::fill(s, M, ns * n, sld, 0x3a1u + (uint64_t)(M * 3 + n), 4.0f, false);
+    nc_elem::fill(u, M, n, uld, 0x3b7u + (uint64_t)(M * 5 + n), 2.0f, false);
+    nc_elem::fill(v, M, n, uld, 0x3c9u + (uint64_t)(M * 11 + n), 2.0f, false);
+    /* A zero row (eps alone) when there are rows to spare. */
+    if (M > 2 && !write)
+        for (int64_t i = 0; i < ns * n; ++i) s[(size_t)(sld + i)] = 0;
+    std::vector<float> wl((size_t)ns), rl((size_t)ns), r0((size_t)ns), r1((size_t)ns);
+    for (int64_t k = 0; k < ns; ++k) {
+        wl[(size_t)k] = 0.9f * (float)k - 1.1f;
+        rl[(size_t)k] = 2.5f - 1.3f * (float)k;
+        r0[(size_t)k] = k == 0 ? 9.0f : 1.7f * (float)(k - 1) - 1.3f;
+        r1[(size_t)k] = -0.4f + 0.8f * (float)k;
+    }
+    std::vector<float> g0((size_t)n), g1((size_t)n);
+    for (int64_t i = 0; i < n; ++i) {
+        g0[(size_t)i] = 0.25f + (float)((i * 37) % 101) / 50.0f;
+        g1[(size_t)i] = 1.5f - (float)((i * 13) % 89) / 60.0f;
+    }
+    std::vector<uint16_t> y0((size_t)(M * yld), 0x1234), y1((size_t)(M * yld), 0x1234);
+    std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("streams", ns), PF("max_forget", 0.1),
+                                 PF("eps", 1e-5), PS("dtype", "bf16") };
+    auto args = [&](void* pu, void* pu2, void* pwl, void* prl, void* ps_, void* pr0, void* pg0,
+                    void* py0, void* pr1, void* pg1, void* py1) {
+        std::vector<RadTensor> t(11);
+        if (write) {
+            t[0] = T(pu, RAD_BF16, { M, n }); t[0].stride[0] = uld;
+            if (u2) { t[1] = T(pu2, RAD_BF16, { M, n }); t[1].stride[0] = uld; }
+            t[2] = T(pwl, RAD_F32, { ns });
+            t[3] = T(prl, RAD_F32, { ns });
+        }
+        t[4] = T(ps_, RAD_BF16, { M, ns * n }); t[4].stride[0] = sld;
+        t[5] = T(pr0, RAD_F32, { ns });
+        t[6] = T(pg0, RAD_F32, { n });
+        t[7] = T(py0, RAD_BF16, { M, n }); t[7].stride[0] = yld;
+        if (ports == 2) {
+            t[8] = T(pr1, RAD_F32, { ns });
+            t[9] = T(pg1, RAD_F32, { n });
+            t[10] = T(py1, RAD_BF16, { M, n }); t[10].stride[0] = yld;
+        }
+        return t;
+    };
+    std::vector<uint16_t> hs = s;
+    std::vector<RadTensor> ht = args(u.data(), v.data(), wl.data(), rl.data(), hs.data(), r0.data(),
+                                     g0.data(), y0.data(), r1.data(), g1.data(), y1.data());
+    RadArgs ha{};
+    ha.t = ht.data(); ha.n_t = ports == 2 ? 11 : 8; ha.p = ps.data(); ha.n_p = (int)ps.size();
+    ha.world_size = 1;
+    if (oracle->launch(&ha, nullptr) != RAD_OK) { ok(nm.c_str(), false, "oracle refused"); return; }
+    void *du = dput(u), *dv = dput(v), *dwl = dput(wl), *drl = dput(rl), *ds = dput(s),
+         *dr0 = dput(r0), *dg0 = dput(g0), *dr1 = dput(r1), *dg1 = dput(g1),
+         *dy0 = dput(std::vector<uint16_t>((size_t)(M * yld), 0x1234)),
+         *dy1 = dput(std::vector<uint16_t>((size_t)(M * yld), 0x1234));
+    std::vector<RadTensor> dt = args(du, dv, dwl, drl, ds, dr0, dg0, dy0, dr1, dg1, dy1);
+    RadArgs da{};
+    da.t = dt.data(); da.n_t = ha.n_t; da.p = ps.data(); da.n_p = (int)ps.size(); da.world_size = 1;
+    const int rc = r->launch(&da, nullptr);
+    if (st_stream_sync(nullptr) != hipSuccess || rc != RAD_OK) {
+        ok(nm.c_str(), false, fmt("launch rc=%d", rc));
+        return;
+    }
+    const std::vector<uint16_t> gs = dget<uint16_t>(ds, s.size());
+    int64_t sd = 0;
+    for (size_t i = 0; i < gs.size(); ++i) sd += gs[i] != hs[i];
+    int64_t yd = 0;
+    bool guards = true;
+    for (int p = 0; p < ports; ++p) {
+        const std::vector<uint16_t> gy = dget<uint16_t>(p ? dy1 : dy0, (size_t)(M * yld));
+        const std::vector<uint16_t>& want = p ? y1 : y0;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t i = 0; i < yld; ++i) {
+                const size_t o = (size_t)(m * yld + i);
+                if (i < n) yd += gy[o] != want[o];
+                else guards = guards && gy[o] == 0x1234;
+            }
+    }
+    ok(nm.c_str(), sd == 0 && yd == 0,
+       fmt("streams %lld differ, outputs %lld differ", (long long)sd, (long long)yd));
+    ok((nm + " padding untouched").c_str(), guards);
+    if (iters > 0) {
+        const RadKernelInfo* ww = find(pl, "wres_write_bf16");
+        const RadKernelInfo* wr = find(pl, "wres_read_bf16");
+        const RadKernelInfo* rn = find(pl, "rmsnorm_bf16");
+        const double after = st_time_us([&](int) { (void)r->launch(&da, nullptr); }, iters, nullptr);
+        double before = -1.0;
+        if (ww && wr && rn) {
+            void* drd = dput(std::vector<uint16_t>((size_t)(M * n), 0));
+            std::vector<RadParam> pw = { PI("M", M), PI("n", n), PI("streams", ns),
+                                         PF("max_forget", 0.1), PS("dtype", "bf16") };
+            std::vector<RadParam> pr = { PI("M", M), PI("n", n), PI("streams", ns),
+                                         PS("dtype", "bf16") };
+            std::vector<RadParam> pn = { PI("M", M), PI("n", n), PF("eps", 1e-5), PF("wadd", 0.0),
+                                         PS("dtype", "bf16") };
+            std::vector<RadTensor> tw = { dt[0], dt[1], dt[2], dt[3], dt[4] };
+            std::vector<RadTensor> tr[2], tn[2];
+            for (int p = 0; p < ports; ++p) {
+                tr[p] = { dt[4], dt[p ? 8 : 5], T(drd, RAD_BF16, { M, n }) };
+                tn[p] = { T(drd, RAD_BF16, { M, n }), dt[p ? 9 : 6], dt[p ? 10 : 7] };
+            }
+            auto mk = [](std::vector<RadTensor>& t, std::vector<RadParam>& p) {
+                RadArgs x{};
+                x.t = t.data(); x.n_t = (int)t.size(); x.p = p.data(); x.n_p = (int)p.size();
+                x.world_size = 1;
+                return x;
+            };
+            RadArgs aw = mk(tw, pw), ar[2], an[2];
+            for (int p = 0; p < ports; ++p) { ar[p] = mk(tr[p], pr); an[p] = mk(tn[p], pn); }
+            before = st_time_us([&](int) {
+                if (write) (void)ww->launch(&aw, nullptr);
+                for (int p = 0; p < ports; ++p) {
+                    (void)wr->launch(&ar[p], nullptr);
+                    (void)rn->launch(&an[p], nullptr);
+                }
+            }, iters, nullptr);
+        }
+        std::printf("        junction M=%-5lld %s%d port%s   before (%d launches) %8.2f us  ->  "
+                    "after %8.2f us\n", (long long)M, write ? (u2 ? "write+u2, " : "write, ") : "",
+                    ports, ports > 1 ? "s" : " ", (write ? 1 : 0) + 2 * ports, before, after);
+    }
+    dfree_all();
+}
+
 /* --perfnemochonk [iters]: NemoChonk-Nano's new rows at the model's shapes, decode (1 token) and
  * prefill (512 and 2048 tokens): the clamp over the routed product (10 slots a token, 4096 wide,
  * bf16-rounded clamp) and over the shared expert's and the dense FFN's (4096 and 12288 wide), the
@@ -23254,6 +23391,13 @@ static void nemochonk_perf(const Plugin& pl, int iters) {
         wres_read_check(pl, tok, 3072, 3, 0, false, iters);
         wres_write_check(pl, tok, 3072, 3, false, 0.1, 0, iters);
         wres_write_check(pl, tok, 3072, 3, true, 0.1, 0, iters);
+    }
+    /* The wide residual's junctions: before (wres_write, then wres_read + rmsnorm a port) and
+     * after (one wres_write_read_rmsnorm). */
+    for (int64_t tok : { 1, 4, 512, 2048 }) {
+        wres_wrn_check(pl, tok, 3072, 3, true, false, 1, 0, iters);   /* mixer -> FFN */
+        wres_wrn_check(pl, tok, 3072, 3, true, true, 1, 0, iters);    /* MoE -> next mixer */
+        wres_wrn_check(pl, tok, 3072, 3, true, true, 2, 0, iters);    /* MoE -> next shortcut */
     }
     for (int64_t tok : { 1, 4, 32, 512, 2048 }) nemochonk_moe_chain(pl, tok, false, iters);
 }
@@ -41094,6 +41238,20 @@ static void device_phase(const Plugin& pl) {
             ple_conv_w4_check(pl, 8448, { 4, 3, 4, 1 }, { 1, 2, 4, 3 }, rsd);
             ple_conv_w4_check(pl, 8448, { 1, 1 }, { 1, 1 }, rsd);
             ple_conv_w4_check(pl, 645, { 40, 7 }, {}, rsd);   /* ragged: a channel a thread */
+        }
+    }
+    if (sel("wres_write_read_rmsnorm_bf16")) {
+        for (int ports : { 1, 2 }) {
+            wres_wrn_check(pl, 1, 3072, 3, true, false, ports, 0);
+            wres_wrn_check(pl, 4, 3072, 3, true, true, ports, 0);
+            wres_wrn_check(pl, 37, 3072, 3, false, false, ports, 0);    /* the first block's read */
+            wres_wrn_check(pl, 300, 3072, 3, true, true, ports, 8);
+            wres_wrn_check(pl, 5, 645, 3, true, true, ports, 3);        /* ragged: a column a thread */
+            wres_wrn_check(pl, 3, 8192, 8, true, false, ports, 0);      /* the widest row, 8 streams */
+            wres_wrn_check(pl, 6, 40, 1, false, false, ports, 0);
+            /* Two chunks a thread (64 rows and more): the widest row, and a ragged one. */
+            wres_wrn_check(pl, 70, 8192, 3, true, true, ports, 0);
+            wres_wrn_check(pl, 100, 645, 3, true, false, ports, 5);
         }
     }
     if (sel("wres_read_bf16")) {

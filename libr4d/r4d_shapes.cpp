@@ -702,4 +702,15 @@ extern "C" int r4d_shape_wres_write(const RadParam* p, int n_p, int operand, Rad
                              opd((uint32_t)RAD_F32, s), opd(D, M, s * n) };
     R4D_PICK(l);
 }
+extern "C" int r4d_shape_wres_write_read_rmsnorm(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams", 3);
+    if (M <= 0 || n <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const uint32_t F = (uint32_t)RAD_F32;
+    const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, n), opd(F, s), opd(F, s), opd(D, M, s * n),
+                             opd(F, s), opd(F, n), opd(D, M, n), opd(F, s), opd(F, n),
+                             opd(D, M, n) };
+    R4D_PICK(l);
+}
 #undef R4D_PICK

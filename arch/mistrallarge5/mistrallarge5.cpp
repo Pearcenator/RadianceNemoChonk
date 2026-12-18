@@ -347,6 +347,10 @@ struct Layer {
     Block          bl{};
     WideRead       mix_read{}, route_read{}, ffn_read{};
     WideWrite      mix_write{}, ffn_write{};
+    /* The junctions this block opens: `pre` (the previous block's last write, if any, and this
+     * block's mixer read, with the shortcut MoE's routed read) and `mid` (the mixer's write and
+     * the FFN's read). The last block's last write closes in Model::fin. */
+    WideJunction   pre{}, mid{};
     GdpQ           gdp{};
     Sdsa           sdsa{};
     NemoChonkDense dense{};
@@ -382,6 +386,7 @@ struct Model {
     ImageRows     inject{};
     WideEnter   enter{};
     WideReadout readout{};
+    WideJunction fin{};
     /* The draft head and its layer (index n_sub), declared only when the deployment speculates. */
     bool         want_mtp = false, have_mtp = false;
     Ml5Mtp       mtp{};
@@ -646,7 +651,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(m.enter.declare(b, g, s.wr, m.embd, m.S));
 
     /* The blocks, each declared in the order step() issues it (the buffer plan reads liveness
-     * from declaration order). */
+     * from declaration order). A write port is declared with the reads after it, as the
+     * junction that issues them together. */
+    WideWrite* pending = nullptr;
     for (Layer& lay : m.layers) {
         const Block& bl = lay.bl;
         const int i = bl.mix;
@@ -661,6 +668,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.route_read.declare(b, nm, g, s.wr, i, nm.f("blk.%d.route_read", i),
                                                 rs, m.S, m.rd, m.route));
         }
+        RAD_ARCH_TRY(lay.pre.declare(b, g, s.wr, pending, &lay.mix_read,
+                                     bl.ffn == 'E' ? &lay.route_read : nullptr, nullptr));
         const char* pre = nm.ckpt("layers.%d.attention", i);
         if (bl.mixer == 'M') {
             RAD_ARCH_TRY(lay.gdp.declare(b, nm, g, m.gdp_cfg, i, m.gdp_state, m.gdp_conv,
@@ -672,11 +681,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.mix_write.declare(b, nm, g, s.wr, i, nm.f("blk.%d.attn_write", i),
                                            write_src(nm, i, "attention_connection"), m.y, 0,
                                            m.S));
+        pending = &lay.mix_write;
         if (!bl.ffn) continue;
         const int j = bl.ffn_at;
         RAD_ARCH_TRY(lay.ffn_read.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_read", j),
                                           read_src(nm, j, "ffn_connection", "ffn_norm"), m.S,
                                           m.rd, m.act));
+        RAD_ARCH_TRY(lay.mid.declare(b, g, s.wr, pending, &lay.ffn_read, nullptr, nullptr));
         rad_buf u2 = 0;
         if (bl.ffn == '-') {
             RAD_ARCH_TRY(lay.dense.declare(b, nm, g, j, m.moe_shape, m.dense_wire,
@@ -688,12 +699,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(lay.ffn_write.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
                                            write_src(nm, j, "ffn_connection"), m.y, u2, m.S));
+        pending = &lay.ffn_write;
     }
 
     /* The final read port, the model norm and the untied head; fp32 logits from bf16 operands
      * (skeleton.md §3.6: the reference's torch.mm with out_dtype float32). */
     RAD_ARCH_TRY(m.readout.declare(b, nm, g, s.wr, nm.ckpt("wide_residual_readout.read_logit"),
                                    nm.ckpt("norm.weight"), m.S, m.rd, m.final_hidden));
+    RAD_ARCH_TRY(m.fin.declare(b, g, s.wr, pending, nullptr, nullptr, &m.readout));
     m.gather = rw(b,
                   RAD_OP(b, "gather_rows",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd),
@@ -765,19 +778,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     m.enter.step(c, m.embd, m.S, T);
     for (const Layer& l : m.layers) {
-        /* Both reads of a shortcut block see the block input (skeleton.md §3.5). */
-        l.mix_read.step(c, T);
-        if (l.bl.ffn == 'E') l.route_read.step(c, T);
+        /* The previous block's last write, then both reads of a shortcut block, which see the
+         * block input (skeleton.md §3.5). */
+        l.pre.step(c, T);
         if (l.bl.mixer == 'M') l.gdp.step(c, batch);
         else                   l.sdsa.step(c, batch);
-        l.mix_write.step(c, T);
         if (!l.bl.ffn) continue;
-        l.ffn_read.step(c, T);
+        l.mid.step(c, T);   /* the mixer's write, the FFN's read */
         if (l.bl.ffn == '-') l.dense.step(c, batch);
         else                 l.moe.step(c, batch);
-        l.ffn_write.step(c, T);
     }
-    m.readout.step(c, T);
+    m.fin.step(c, T);   /* the last write and the readout */
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.gather, batch->n_out, brows(m.final_hidden, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out),

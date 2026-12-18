@@ -14,9 +14,10 @@
  * (libref/ref_wres.cpp holds the rounding rules). m is `max_forget` (0.1); U is the branch output,
  * the same for every stream.
  *
- * A port's norm is a separate op over the read's bf16 output, as in the reference (the read rounds
- * once, then the norm reads it); NormQuant also writes the codes the next linear reads when the
- * trunk is quantised. Every rank holds the whole stream and runs the ports redundantly: the branch
+ * A port's norm reads the read's bf16-rounded output, as in the reference (the read rounds once,
+ * then the norm reads it). On the bf16 trunk a junction -- the write closing one block and the
+ * reads opening the next -- is one fused op (WideJunction); on an int8 trunk the norms are
+ * NormQuant ops, which also write the codes the next linear reads. Every rank holds the whole stream and runs the ports redundantly: the branch
  * outputs a port writes are already summed over the ranks by the block that made them, so the
  * streams stay identical across ranks with no collective here.
  *
@@ -37,6 +38,7 @@
 #include <arch/rad_linear.h>
 
 #include <cmath>
+#include <vector>
 
 namespace rad {
 namespace arch {
@@ -76,7 +78,9 @@ struct WideEnter {
 
 /* One read port and its RMSNorm: `x` (an ActQ, so the next linear's codes are written too) from
  * the streams. `rd` is the read's bf16 output, a scratch every port may share: each port's norm
- * consumes it before the next port writes it. */
+ * consumes it before the next port writes it. A port is declared in two steps: its weights
+ * (declare), then -- by the WideJunction that issues it -- either its own two ops (declare_ops) or
+ * its part of the junction's fused op. */
 struct WideRead {
     struct Src {
         const char* logit = nullptr;   /* checkpoint: `...reader.read_logit` [streams] */
@@ -87,15 +91,17 @@ struct WideRead {
     rad_op     op_read = 0;
     NormQuant  norm{};
     rad_buf    S = 0, rd = 0;
+    ActQ       out{};
 
     /* `name` is the declared stem ("blk.3.attn_read"); the logit is declared `<name>.logit` and
      * the gain `<name>_norm.weight`. */
     int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c, int layer,
                 const char* name, const Src& src, rad_buf streams, rad_buf scratch,
-                const ActQ& out) {
+                const ActQ& o) {
         cfg = c;
         S = streams;
         rd = scratch;
+        out = o;
         if (!WideResid::config_ok(c) || !name || !src.logit || !src.gain || !S || !rd || !out.x)
             return RAD_E_INVAL;
         const char* ln = nm.f("%s.logit", name);
@@ -106,10 +112,15 @@ struct WideRead {
                        grp_layer(layer));
         gain = decl_w(b, gn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                       grp_layer(layer));
-        if (!logit || !gain) return RAD_E_INVAL;
+        return logit && gain ? RAD_OK : RAD_E_INVAL;
+    }
+    /* The junction can fuse this port: its norm writes a bf16 plane alone, with no `1 + w`. */
+    bool fusable(const Geom& g) const { return !out.cq() && !out.cs() && g.wadd == 0.0f; }
+    rad_buf y() const { return out.x; }
+    int declare_ops(RadBuilder* b, const Geom& g) {
         op_read = rw(b, RAD_OP(b, "wres_read",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                          RAD_INT("streams", c.streams),
+                                          RAD_INT("streams", cfg.streams),
                                           RAD_STR("dtype", "bf16")),
                                RAD_WEIGHTS(logit)),
                      { S }, { rd });
@@ -122,7 +133,8 @@ struct WideRead {
     }
 };
 
-/* One write port with retention: S_k = gamma_k S_k + beta_k U, U = u (+ u2). */
+/* One write port with retention: S_k = gamma_k S_k + beta_k U, U = u (+ u2). Weights by declare,
+ * the op (when not fused into a junction) by declare_ops. */
 struct WideWrite {
     struct Src {
         const char* write_logit     = nullptr;   /* `...writer.write_logit` [streams] */
@@ -137,6 +149,7 @@ struct WideWrite {
     int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c, int layer,
                 const char* name, const Src& src, rad_buf branch, rad_buf branch2,
                 rad_buf streams) {
+        (void)g;
         cfg = c;
         S = streams;
         u = branch;
@@ -152,10 +165,12 @@ struct WideWrite {
                     grp_layer(layer));
         rl = decl_w(b, rn, RAD_F32, { c.streams }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                     grp_layer(layer));
-        if (!wl || !rl) return RAD_E_INVAL;
+        return wl && rl ? RAD_OK : RAD_E_INVAL;
+    }
+    int declare_ops(RadBuilder* b, const Geom& g) {
         const RadParam ps[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                RAD_INT("streams", c.streams), RAD_F64("max_forget", c.max_forget),
-                                RAD_STR("dtype", "bf16") };
+                                RAD_INT("streams", cfg.streams),
+                                RAD_F64("max_forget", cfg.max_forget), RAD_STR("dtype", "bf16") };
         const rad_weight ws[] = { wl, rl };
         op = rad_decl_op(b, "wres_write", ps, (int)(sizeof ps / sizeof ps[0]), ws, 2);
         if (u2) op = rw(b, op, { u, u2, S }, { S });
@@ -170,6 +185,7 @@ struct WideWrite {
 
 /* The final read port and the model's norm, into the plain bf16 plane the head gathers from. */
 struct WideReadout {
+    WideResid::Config cfg{};
     rad_weight logit = 0, gain = 0;
     rad_op     op_read = 0, op_norm = 0;
     rad_buf    S = 0, rd = 0, out = 0;
@@ -177,6 +193,7 @@ struct WideReadout {
     int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c,
                 const char* logit_src, const char* gain_src, rad_buf streams, rad_buf scratch,
                 rad_buf hidden) {
+        cfg = c;
         S = streams;
         rd = scratch;
         out = hidden;
@@ -190,10 +207,12 @@ struct WideReadout {
                        grp_model());
         gain = decl_w(b, gn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                       grp_model());
-        if (!logit || !gain) return RAD_E_INVAL;
+        return logit && gain ? RAD_OK : RAD_E_INVAL;
+    }
+    int declare_ops(RadBuilder* b, const Geom& g) {
         op_read = rw(b, RAD_OP(b, "wres_read",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                          RAD_INT("streams", c.streams),
+                                          RAD_INT("streams", cfg.streams),
                                           RAD_STR("dtype", "bf16")),
                                RAD_WEIGHTS(logit)),
                      { S }, { rd });
@@ -203,6 +222,78 @@ struct WideReadout {
     void step(RadCtx* c, int64_t T) const {
         RAD_ISSUE_N(c, op_read, T, brows(S, T), RAD_W(logit), brows(rd, T));
         RAD_ISSUE_N(c, op_norm, T, brows(rd, T), RAD_W(gain), brows(out, T));
+    }
+};
+
+/* A junction of the residual: the write that closes one block (or none, after the embedding)
+ * and the read port(s) that open the next -- a block's mixer read, with the shortcut MoE's routed
+ * read beside it, the FFN's read, or the final readout. When every port's norm writes a plain
+ * bf16 plane (the bf16 trunk) it is one `wres_write_read_rmsnorm`: the streams are read once,
+ * not once for the write and once a port, and five launches become one. Otherwise (an int8 trunk,
+ * whose norms also write the next linear's codes) the parts' own ops, in the same order. The two
+ * differ only in the order of the norm's sum of squares (ref_wres.cpp). */
+struct WideJunction {
+    const WideWrite*   w = nullptr;
+    const WideRead*    r[2] = {};
+    const WideReadout* ro = nullptr;
+    rad_op op = 0;   /* the fused form, or 0 */
+
+    /* `rd1` with `rd0` only; `out` (the readout) alone. Declared where step() issues it. */
+    int declare(RadBuilder* b, const Geom& g, const WideResid::Config& c, WideWrite* wr,
+                WideRead* rd0, WideRead* rd1, WideReadout* out) {
+        w = wr;
+        r[0] = rd0;
+        r[1] = rd1;
+        ro = out;
+        if ((rd0 != nullptr) == (out != nullptr) || (rd1 && !rd0)) return RAD_E_INVAL;
+        const bool fuse = (!rd0 || rd0->fusable(g)) && (!rd1 || rd1->fusable(g)) &&
+                          (!out || g.wadd == 0.0f);
+        if (!fuse) {
+            if (wr) RAD_ARCH_TRY(wr->declare_ops(b, g));
+            if (rd0) RAD_ARCH_TRY(rd0->declare_ops(b, g));
+            if (rd1) RAD_ARCH_TRY(rd1->declare_ops(b, g));
+            if (out) RAD_ARCH_TRY(out->declare_ops(b, g));
+            return RAD_OK;
+        }
+        const rad_buf S = rd0 ? rd0->S : out->S;
+        std::vector<RadParam> ps = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                     RAD_INT("streams", c.streams), RAD_F64("eps", g.eps),
+                                     RAD_STR("dtype", "bf16") };
+        if (wr) ps.push_back(RAD_F64("max_forget", c.max_forget));
+        std::vector<rad_weight> ws;
+        if (wr) { ws.push_back(wr->wl); ws.push_back(wr->rl); }
+        if (rd0) { ws.push_back(rd0->logit); ws.push_back(rd0->gain); }
+        else     { ws.push_back(out->logit); ws.push_back(out->gain); }
+        if (rd1) { ws.push_back(rd1->logit); ws.push_back(rd1->gain); }
+        op = rad_decl_op(b, "wres_write_read_rmsnorm", ps.data(), (int)ps.size(), ws.data(),
+                         (int)ws.size());
+        std::vector<rad_buf> in, outs;
+        if (wr) { in.push_back(wr->u); if (wr->u2) in.push_back(wr->u2); }
+        in.push_back(S);
+        if (wr) outs.push_back(S);
+        outs.push_back(rd0 ? rd0->y() : out->out);
+        if (rd1) outs.push_back(rd1->y());
+        if (!op) return RAD_E_INVAL;
+        rad_op_reads(b, op, in.data(), (int)in.size());
+        rad_op_writes(b, op, outs.data(), (int)outs.size());
+        return RAD_OK;
+    }
+    void step(RadCtx* c, int64_t T) const {
+        if (!op) {
+            if (w) w->step(c, T);
+            if (r[0]) r[0]->step(c, T);
+            if (r[1]) r[1]->step(c, T);
+            if (ro) ro->step(c, T);
+            return;
+        }
+        const rad_buf S = r[0] ? r[0]->S : ro->S;
+        const rad_buf y0 = r[0] ? r[0]->y() : ro->out;
+        RAD_ISSUE_N(c, op, T, w ? brows(w->u, T) : RAD_NONE,
+                    w && w->u2 ? brows(w->u2, T) : RAD_NONE, w ? RAD_W(w->wl) : RAD_NONE,
+                    w ? RAD_W(w->rl) : RAD_NONE, brows(S, T),
+                    RAD_W(r[0] ? r[0]->logit : ro->logit), RAD_W(r[0] ? r[0]->gain : ro->gain),
+                    brows(y0, T), r[1] ? RAD_W(r[1]->logit) : RAD_NONE,
+                    r[1] ? RAD_W(r[1]->gain) : RAD_NONE, r[1] ? brows(r[1]->y(), T) : RAD_NONE);
     }
 };
 

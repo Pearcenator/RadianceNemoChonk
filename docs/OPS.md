@@ -51,6 +51,7 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `raon_mhc_mix` | `M`(range) `n` `streams` `dtype` | `stream`, `branch`, `h_post`, `h_res` → `out` (`h_res @ stream + h_post ⊗ branch`, one rounding) |
 | `wres_read` | `M`(range) `n` `streams` `dtype` | `s`, `r`w → `y` (NemoChonk wide residual read: `sum_k bf16(sigmoid(r_k)) * s_k`, one rounding; factors not normalised) |
 | `wres_write` | `M`(range) `n` `streams` `max_forget`:f64 `dtype` | `u`, `u2`?, `w`w, `ret`w, `s`:inout (s_k = rd(rd(s_k*gamma_k) + U*beta_k), beta = 2 sigmoid(w), gamma = 1 - max_forget*sigmoid(-ret), U = rd(u + u2) when u2 is present) |
+| `wres_write_read_rmsnorm` | `M`(range) `n` `streams` `max_forget`:f64/opt `eps`:f64 `dtype` | `u`?, `u2`?, `w`w?, `ret`w?, `s`:inout, `r`w, `g`w → `y`, `r2`w?, `g2`w?, `y2`? (a wide-residual junction in one pass: wres_write when u is present, then per port wres_read rounded to the stream dtype and an RMS norm with the f32 gain; ss summed by 1024 lanes over 8-column chunks, then an xor butterfly) |
 | `layernorm` | `M`(range) `n` `eps`:f64 `dtype` | `x`, `w`w, `b`w? → `y` |
 | `grid_embed` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
 | `grid_embed_pad` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
