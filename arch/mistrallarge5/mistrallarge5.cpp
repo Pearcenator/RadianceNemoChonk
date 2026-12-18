@@ -583,7 +583,12 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     w.token = m.token;
     w.head = m.head;
     if (w.coupled && !m.draft_vocab.empty()) {
-        w.head_src = m.nm.f("output.weight");
+        /* The drafter's own copy of the head when a weight sidecar adds one (`rad-sidecar --copy
+         * output.weight=mtp.output.weight`, an int8 form the verify never reads), else the
+         * trunk's. */
+        RadEncoding de{};
+        const char* own = m.nm.f("mtp.output.weight");
+        w.head_src = weight_enc(b, own, &de) ? own : m.nm.f("output.weight");
         w.vocab = m.draft_vocab;
     }
     w.act = m.act;

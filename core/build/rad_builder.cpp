@@ -251,13 +251,22 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         const bool reshape = w.n_sel == 1 && whole && pk.kind == RAD_PLANE_TILED &&
                              pk.block[0] == 1 && pk.block[1] == 1 &&
                              rad_dtype_bits(pk.dtype) >= 8 && fr * fc == vr * vc;
-        /* A view of another weight (`source` set) declared with fewer whole rows of a single
-         * plane: a row selection, which rad_weight_row_order names (finish refuses the view if it
-         * does not). A weight under its own name keeps the extent check. */
+        /* A view of another weight (`source` set) declared with fewer whole rows: a row
+         * selection, which rad_weight_row_order names (finish refuses the view if it does not).
+         * One plane of byte-or-wider elements, or several whose blocks are each one row (codes
+         * and their per-row group scales), so every plane's row r is the weight's row r. A
+         * weight under its own name keeps the extent check. */
         const bool view = d->source && *d->source && std::strcmp(d->source, n.c_str()) != 0;
-        const bool select = view && w.enc_known && whole && !reshape && w.n_sel == 1 &&
-                            fc == vc && vr < fr && rad_dtype_bits(pk.dtype) >= 8;
-        if (select) w.select_of = fr;
+        bool row_planes = true;
+        for (int q = 0; q < w.n_sel; ++q) {
+            const RadEncPlane& pq = w.enc.plane[w.sel[q]];
+            row_planes = row_planes && pq.kind == RAD_PLANE_TILED && pq.block[0] == 1 &&
+                         rad_dtype_bits(pq.dtype) >= 8;
+        }
+        const int64_t lr = w.n_sel == 1 ? fr : sr, lc = w.n_sel == 1 ? fc : sc;
+        const bool select = view && w.enc_known && whole && !reshape && row_planes &&
+                            lc == vc && vr < lr;
+        if (select) w.select_of = lr;
         if (w.enc_known && whole && !reshape && !select && (k == 0 || w.n_sel == 1) &&
             (w.n_sel == 1 ? (fr != vr || fc != vc) : (sr != vr || sc != vc)))
             return err(RAD_E_SHAPE, "weight '%s' is declared [%lld, %lld], and %s of '%s' is "

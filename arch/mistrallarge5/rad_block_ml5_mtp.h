@@ -286,7 +286,10 @@ struct Ml5Mtp {
     int declare_shortlist_head(RadBuilder* b) {
         const int64_t n = (int64_t)w.vocab.size();
         if (!w.head_src || n < 1) return RAD_E_INVAL;
-        sl_head = decl_view(b, nm.f("draft_head.weight"), w.head_src, nullptr, RAD_BF16, { n, E },
+        /* Every plane of the source: bf16 (the trunk's head), or int8 codes with their per-row
+         * group scales (a sidecar's draft copy, logits_gemm's int8 head). */
+        sl_head = decl_view(b, nm.f("draft_head.weight"), w.head_src, nullptr,
+                            weight_codes_dtype(b, w.head_src, RAD_BF16), { n, E },
                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
         if (!sl_head) return RAD_E_INVAL;
         RAD_ARCH_TRY(rad_weight_row_order(b, sl_head, w.vocab.data(), n));
