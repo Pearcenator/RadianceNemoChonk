@@ -6581,6 +6581,16 @@ extern "C" int rad_kernel_chain(int i) {
         "dsa_quant_pow2_e4m3", "mqa_attn_sparse_h256_bf16",
         /* ...and the two-rank all-reduce fused with the junction behind it */
         "ar_wres_write_read_rmsnorm_bf16",
+        /* ...and the rows it shares with ERNIE 5.5 (the SDSA cache store, the indexer's store,
+         * score and top-k) and with every routed model (the MoE scatter's small form; the general
+         * form stays plain). Measured on R9700s, greedy text unchanged: NemoChonk-Nano TP2 spec 3
+         * coupled 134.52 -> 135.89 tok/s; ERNIE 5.5 IQ3RS TP4 on these libr4d rows, spec 7
+         * adaptive 198.8 -> 205.6, spec 0 bit-identical; Qwen3.8-Flash-Next IQ5R TP2 (scatter)
+         * 143.34 -> 143.50. ple_conv_w4_bf16 (+0.22 ms a NemoChonk step: its waiting blocks sit
+         * beside the gdp_in GEMM) and moe_gemm_mxfp4a8 (+2.04 ms: ~16k mostly empty expert
+         * blocks each wait and add) measured slower chained and stay out. */
+        "kv_store_fp8ds", "moe_scatter_i32",
+        "dsa_index_store_fp8", "dsa_token_score_fp8", "dsa_token_select_i32",
 };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -6641,7 +6651,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gemm_nt_ggml_qk256_gemv", "gemm_nt_ggml_qk32_gemv", "logits_gemm_ggml_qk256_gemv",
         "logits_gemm_ggml_qk32_gemv", "moe_gemm_ggml_qk256_gemv", "moe_gemm_ggml_qk32_gemv",
         /* the MoE scatter (small form only; the general form stays plain), the scored router */
-        "moe_scatter_i32", "moe_scatter_inv_i32", "router_scored_topk_f32", "router_scored_topk_vl_f32",
+        "moe_scatter_inv_i32", "router_scored_topk_f32", "router_scored_topk_vl_f32",
         /* the indexer's score and top-k */
         "ds41_index_score_d128_bf16", "ds41_index_topk",
     };

@@ -144,7 +144,7 @@ template <> __device__ __forceinline__ float ld_val<float>(const float* p, long 
 /* One workgroup a token, a wave a 128-wide group (K's groups, then V's), each lane four values.
  * ALIGNED: the cache row's codes and scales can be written as dwords. */
 template <class T, bool ALIGNED>
-__global__ __launch_bounds__(128) void kv_store_fp8ds_kernel(
+__device__ __forceinline__ void kv_store_fp8ds_body(
     const T* __restrict__ k, const T* __restrict__ v, const void* __restrict__ sm, int sm64,
     uint8_t* __restrict__ kv, Rows kr, Rows vr, long sm_s, int D, int bs, long slots,
     long kv_p, long kv_t) {
@@ -177,6 +177,18 @@ __global__ __launch_bounds__(128) void kv_store_fp8ds_kernel(
             }
         }
     }
+}
+
+/* CH `r4dchain`: the chained form (r4d_chain.h), which a decode or verify step takes; the wrapper
+ * brackets the body (whose blocks with no slot return early) so every block reaches the done. */
+template <class T, bool ALIGNED, class CH>
+__global__ __launch_bounds__(128) void kv_store_fp8ds_kernel(
+    const T* __restrict__ k, const T* __restrict__ v, const void* __restrict__ sm, int sm64,
+    uint8_t* __restrict__ kv, Rows kr, Rows vr, long sm_s, int D, int bs, long slots,
+    long kv_p, long kv_t) {
+    if (CH::on) r4d_chain_wait();
+    kv_store_fp8ds_body<T, ALIGNED>(k, v, sm, sm64, kv, kr, vr, sm_s, D, bs, slots, kv_p, kv_t);
+    if (CH::on) r4d_chain_done();
 }
 
 } /* namespace */
@@ -244,13 +256,18 @@ extern "C" int r4d_rad_kv_store_fp8ds(const RadArgs* a, RadStream s) {
     const long slots = (long)kv->shape[0] * bs;
     const bool al = ((uintptr_t)kv->data & 3) == 0 && kv->stride[0] % 4 == 0 && kv->stride[2] % 4 == 0;
     const int sm64 = sm->dtype == RAD_I64;
+    /* The chained form at decode and verify heights. */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     auto go = [&](auto tag, auto alt) -> int {
         using T = decltype(tag);
         constexpr bool AL = decltype(alt)::value;
-        return R4D_EMIT(s, (kv_store_fp8ds_kernel<T, AL>), dim3((unsigned)M), dim3(128), 0,
-                        (const T*)k->data, (const T*)v->data, (const void*)sm->data, sm64,
-                        (uint8_t*)kv->data, kr, vr, sm_s, (int)D, (int)bs, slots,
-                        (long)kv->stride[0], (long)kv->stride[2]);
+#define KV_FP8DS_LAUNCH(CH)                                                                      \
+    R4D_EMIT(s, (kv_store_fp8ds_kernel<T, AL, CH>), dim3((unsigned)M), dim3(128), 0,             \
+             (const T*)k->data, (const T*)v->data, (const void*)sm->data, sm64,                  \
+             (uint8_t*)kv->data, kr, vr, sm_s, (int)D, (int)bs, slots, (long)kv->stride[0],      \
+             (long)kv->stride[2])
+        return chain ? KV_FP8DS_LAUNCH(r4dchain) : KV_FP8DS_LAUNCH(R4dUnchained);
+#undef KV_FP8DS_LAUNCH
     };
     using AT = std::true_type;
     using AF = std::false_type;
