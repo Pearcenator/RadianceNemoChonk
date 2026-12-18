@@ -6571,13 +6571,12 @@ extern "C" int rad_kernel_chain(int i) {
         /* NemoChonk-Nano's (mistrallarge5) decode pass, the rows only it issues: the clamped
          * relu^2, the wide-residual junction, the GDP recurrent update and its gated norm (their
          * decode and verify launches; prefill stays plain). Chained on two R9700 (TP2, vision
-         * tower in host memory), the step went from 13.52 to 12.76 ms without a drafter. ple_conv_w4_bf16 and moe_gemm_mxfp4a8
-         * stay out: GLM5-Next, Qwen4exp and ERNIE 5.5 issue them too and chain always, unmeasured
-         * with them chained. */
+         * tower in host memory), the step went from 13.52 to 12.76 ms without a drafter. The rows
+         * it shares with other plugins follow below, each with its measurement. */
         "relu2_clamped_bf16", "wres_write_read_rmsnorm_bf16",
         "gdp_update_k128_bf16", "gdp_o_norm_bf16",
-        /* ...and its sparse-attention layers' query quantiser and attention (the indexer's
-         * score, select and store stay out: ERNIE 5.5 issues them too) */
+        /* ...and its sparse-attention layers' query quantiser and attention (the indexer's rows,
+         * which ERNIE 5.5 issues too, below) */
         "dsa_quant_pow2_e4m3", "mqa_attn_sparse_h256_bf16",
         /* ...and the two-rank all-reduce fused with the junction behind it */
         "ar_wres_write_read_rmsnorm_bf16",
