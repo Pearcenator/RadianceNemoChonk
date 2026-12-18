@@ -33,9 +33,11 @@
  * block: the experts are expert-parallel (whole experts [expert_base, expert_base + n_expert) a
  * rank, the replicated router picking from all 512), MoeQ's gather writes the rank's partial latent
  * sum and its all-reduce (Config::no_reduce 0) sums it over the 768-wide row -- a quarter of the
- * hidden width. Everything after it (norm, up projection) and the whole trunk side (router,
- * down projection, shared expert, dense FFN) is replicated, so the block's output is whole on every
- * rank and the wide residual needs no collective. ERNIE-5.5's latent MoE (arch/ernie55) does the
+ * hidden width. Everything after it (norm, up projection) and the router and down projection are
+ * replicated, so the routed update is whole on every rank. The shared expert and the dense FFN
+ * are tensor-parallel (NemoChonkRelu2Mlp: ff / world a rank, 2 GB a token of bf16 that every rank
+ * read when they were replicated) and their output is all-reduced over the hidden width, in the
+ * block or by the caller's junction. ERNIE-5.5's latent MoE (arch/ernie55) does the
  * same; this differs from it in the router (one sigmoid gate over a separate input), the ungated
  * clamped experts and a BF16 trunk.
  *
@@ -133,15 +135,35 @@ inline Geom mistrallarge5_expert_geom(const Geom& g, int64_t width) {
     return ge;
 }
 
+/* This rank's share of a clamped-relu^2 MLP's hidden width: up is row-sharded and down
+ * column-sharded, so each rank holds ff / world of both and writes a partial `out`. The share must
+ * be whole 128s (the int8 trunk's activation groups and the GEMMs' K tiles): 4096 and 12288 split
+ * over 2 and 4 ranks. */
+inline int mistrallarge5_ff_share(const Geom& g, int64_t ff, int64_t* share) {
+    const int64_t w = g.world > 1 ? g.world : 1;
+    if (ff <= 0 || ff % w || (w > 1 && (ff / w) % 128)) {
+        fprintf(stderr, "radiance: mistrallarge5: a clamped-relu^2 MLP %lld wide does not split "
+                        "into whole 128s over %lld ranks\n", (long long)ff, (long long)w);
+        return RAD_E_UNSUPPORTED;
+    }
+    *share = ff / w;
+    return RAD_OK;
+}
+
 /* One ungated clamped-relu^2 MLP: up [ff, embd] -> relu2_clamped (f32, one rounding: the
  * dense/shared-expert kernel, ML5/mlp.py:17-35, §3) -> down [embd, ff]. The shared expert and the
- * dense FFN; replicated on every rank. */
+ * dense FFN. Tensor-parallel at world > 1 (mistrallarge5_ff_share): up row-sharded, down
+ * column-sharded, and `out` the rank's partial, all-reduced here unless the caller takes the
+ * reduction (`reduce` off, set before declare: a junction that folds it). */
 struct NemoChonkRelu2Mlp {
     LinearQ   up{}, down{};
     GateQuant act{};
     ActQ      in{}, ff{};
     rad_buf   hup = 0, out = 0;
-    int64_t   n_ff = 0;
+    int64_t   n_ff = 0;        /* this rank's share */
+    int64_t   embd = 0;
+    bool      reduce = true;
+    rad_op    op_ar = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& g, int layer, const char* up_base,
                 const char* down_base, const char* src_up, const char* src_down, int64_t width,
@@ -151,24 +173,33 @@ struct NemoChonkRelu2Mlp {
         ff = inter;
         hup = up_out;
         out = output;
-        n_ff = width;
-        if (!in.x || !hup || !ff.x || !out || n_ff <= 0 || !(clamp > 0)) return RAD_E_INVAL;
+        if (!in.x || !hup || !ff.x || !out || !(clamp > 0)) return RAD_E_INVAL;
+        RAD_ARCH_TRY(mistrallarge5_ff_share(g, width, &n_ff));
+        embd = g.n_embd;
+        const bool tp = g.world > 1;
         const RadWeightGroup grp = grp_layer(layer);
-        RAD_ARCH_TRY(up.declare(b, nm, g, up_base, n_ff, g.n_embd, RAD_SHARD_NONE, grp,
-                                { src_up }, in, hup));
+        RAD_ARCH_TRY(up.declare(b, nm, g, up_base, n_ff, g.n_embd,
+                                tp ? RAD_SHARD_ROW : RAD_SHARD_NONE, grp, { src_up }, in, hup));
         /* Probe the down projection first: a plain (bf16) one reads the product itself, so the
          * activation writes no codes nobody reads. */
         if (!down.mapped) RAD_ARCH_TRY(down.probe(b, nm, g, down_base, { src_down }));
         act.silu_only = down.reads_x;
         act.relu2_round = false;
         RAD_ARCH_TRY(act.declare(b, g, hup, ff, n_ff, "relu2", 0, true, false, clamp));
-        return down.declare(b, nm, g, down_base, g.n_embd, n_ff, RAD_SHARD_NONE, grp,
-                            { src_down }, ff, out);
+        RAD_ARCH_TRY(down.declare(b, nm, g, down_base, g.n_embd, n_ff,
+                                  tp ? RAD_SHARD_COL : RAD_SHARD_NONE, grp, { src_down }, ff, out));
+        op_ar = 0;
+        if (tp && reduce) {
+            op_ar = decl_all_reduce(b, g, out);
+            if (!op_ar) return RAD_E_INVAL;
+        }
+        return RAD_OK;
     }
     void step(RadCtx* c, int64_t T) const {
         up.step(c, in, hup, T);
         act.step(c, hup, T);
         down.step(c, ff, out, T);
+        if (op_ar) RAD_ISSUE_N(c, op_ar, T * embd, brows(out, T), RAD_NONE);
     }
 };
 
@@ -177,8 +208,9 @@ struct NemoChonkDense {
     struct Wire {
         ActQ    in{};      /* [max_tok, embd]      ffn_norm's output, set by the caller */
         rad_buf out = 0;   /* [max_tok, embd]      bf16, the update; set by the caller */
-        rad_buf up = 0;    /* [max_tok, dense_ff]  bf16, w1's output */
-        ActQ    ff{};      /* [max_tok, dense_ff]  the clamped relu^2 (+ codes for a quantised w2) */
+        rad_buf up = 0;    /* [max_tok, dense_ff / world]  bf16, w1's output (this rank's share) */
+        ActQ    ff{};      /* [max_tok, dense_ff / world]  the clamped relu^2 (+ codes for a
+                            * quantised w2) */
     };
     Geom              g{};
     Wire              w{};
@@ -189,13 +221,15 @@ struct NemoChonkDense {
                             Wire* w) {
         if (!b || !w) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
-        w->up = decl_b(b, nm.f("mistrallarge5_dense.up"), RAD_BF16, { g.max_tok, s.dense_ff });
-        w->ff.x = decl_b(b, nm.f("mistrallarge5_dense.ff"), RAD_BF16, { g.max_tok, s.dense_ff });
+        int64_t ffw = 0;
+        RAD_ARCH_TRY(mistrallarge5_ff_share(g, s.dense_ff, &ffw));
+        w->up = decl_b(b, nm.f("mistrallarge5_dense.up"), RAD_BF16, { g.max_tok, ffw });
+        w->ff.x = decl_b(b, nm.f("mistrallarge5_dense.ff"), RAD_BF16, { g.max_tok, ffw });
         if (!w->up || !w->ff.x) return RAD_E_INVAL;
         /* An int8 trunk (Geom::i8_group) reads the down projection's codes; a bf16 trunk keeps the
          * FP8 pair the activation has always carried. */
         const bool i8 = g.i8_group != 0;
-        return w->ff.declare_qs(b, nm, g, "mistrallarge5_dense.ff", s.dense_ff, 0, i8, !i8,
+        return w->ff.declare_qs(b, nm, g, "mistrallarge5_dense.ff", ffw, 0, i8, !i8,
                                 i8 ? g.i8_group : RAD_SCALE_GROUP);
     }
 
@@ -241,8 +275,8 @@ struct NemoChonkMoe {
         ActQ    in{};          /* [max_tok, embd]   ffn_norm's output; caller's */
         rad_buf out = 0;       /* [max_tok, embd]   the routed update (+ shared); caller's */
         rad_buf sout = 0;      /* [max_tok, embd]   the shared expert's output */
-        rad_buf sup = 0;       /* [max_tok, shared_ff] */
-        ActQ    sff{};         /* [max_tok, shared_ff] */
+        rad_buf sup = 0;       /* [max_tok, shared_ff / world] */
+        ActQ    sff{};         /* [max_tok, shared_ff / world] */
         /* routed_expert_down_proj's output with its MXFP8 pair (32/ue8m0); then MoeQ's gather,
          * the routed latent sum, all-reduced in place at world > 1. */
         ActQ    lat{};         /* [max_tok, latent] */
@@ -363,13 +397,15 @@ struct NemoChonkMoe {
         RAD_ARCH_TRY(s.check());
         RAD_ARCH_TRY(check_config(s, c));
         const int64_t T = g.max_tok, slots = pass_rows(g, c) * s.top_k, ne = local_experts(s, c);
-        w->sup = decl_b(b, nm.f("mistrallarge5_moe.shared_up"), RAD_BF16, { T, s.shared_ff });
-        w->sff.x = decl_b(b, nm.f("mistrallarge5_moe.shared_ff"), RAD_BF16, { T, s.shared_ff });
+        int64_t sffw = 0;
+        RAD_ARCH_TRY(mistrallarge5_ff_share(g, s.shared_ff, &sffw));
+        w->sup = decl_b(b, nm.f("mistrallarge5_moe.shared_up"), RAD_BF16, { T, sffw });
+        w->sff.x = decl_b(b, nm.f("mistrallarge5_moe.shared_ff"), RAD_BF16, { T, sffw });
         w->sout = decl_b(b, nm.f("mistrallarge5_moe.shared_out"), RAD_BF16, { T, s.embd });
         w->lat.x = decl_b(b, nm.f("mistrallarge5_moe.latent"), RAD_BF16, { T, s.latent });
         w->ln.x = decl_b(b, nm.f("mistrallarge5_moe.latent_norm"), RAD_BF16, { T, s.latent });
         if (!w->sup || !w->sff.x || !w->sout || !w->lat.x || !w->ln.x) return RAD_E_INVAL;
-        RAD_ARCH_TRY(w->sff.declare_qs(b, nm, g, "mistrallarge5_moe.shared_ff", s.shared_ff));
+        RAD_ARCH_TRY(w->sff.declare_qs(b, nm, g, "mistrallarge5_moe.shared_ff", sffw));
         RAD_ARCH_TRY(w->ln.declare_qs(b, nm, g, "mistrallarge5_moe.latent_norm", s.latent));
         /* MXFP8 activations for the MXFP4 experts: per-32 E4M3 under E8M0 scales (§6.2's
          * activation rule is quant_act_fp8's ue8m0 form), with codes on any trunk. */

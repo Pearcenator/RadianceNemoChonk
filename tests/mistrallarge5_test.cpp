@@ -244,19 +244,20 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             CHECK_EQ(writes, 9);
             CHECK_EQ(stream_writes, 9);
             CHECK_EQ(second, 2);
-            /* The dense FFN is replicated on every rank (NemoChonkDense), so its w1 output is the
-             * full 12288-wide row, not a slice. */
+            /* The dense FFN is tensor-parallel (NemoChonkDense): its w1 output is this rank's
+             * 12288 / world slice. */
             const int up = buf_named(b, "mistrallarge5_dense.up");
             REQUIRE(up != 0);
-            CHECK_EQ(b.bufs[(size_t)up - 1].d.shape[1], (int64_t)12288);
+            CHECK_EQ(b.bufs[(size_t)up - 1].d.shape[1], (int64_t)12288 / world);
             /* The all-reduces at world > 1, one per reducing op the real graph declares: the vocab
              * embedding's (exact), each GDP mixer's out projection (Config own_reduce, on), each
-             * SDSA mixer's wo output (Sdsa::Config reduce_out, on) and each shortcut MoE's latent
-             * sum (MoeQ, no_reduce 0, one collective: no separate fp32 combine). The dense FFN and
-             * the shared expert reduce nothing: both are replicated. This cut has 1 + 4 + 1 + 2. */
+             * SDSA mixer's wo output (Sdsa::Config reduce_out, on), each shortcut MoE's latent
+             * sum (MoeQ, no_reduce 0) and its shared expert's output, and each dense FFN's
+             * output (both tensor-parallel). This cut has 1 + 4 + 1 + 2 * 2 + 2. */
             mistrallarge5::Shape s9;
             REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
-            CHECK_EQ(count_ops(b, "all_reduce"), world > 1 ? 1 + s9.n_gdp + s9.n_sdsa + s9.n_moe : 0);
+            CHECK_EQ(count_ops(b, "all_reduce"),
+                     world > 1 ? 1 + s9.n_gdp + s9.n_sdsa + 2 * s9.n_moe + s9.n_dense : 0);
             auto trunk = kit(b, { 1, 1 }, { 8 });
             auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, world);
             CHECK_PASSES(b, v);

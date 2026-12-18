@@ -147,3 +147,88 @@ TEST(mistrallarge5_speculation_returns_the_greedy_tokens) {
     CHECK(accepted > 0);
     CHECK(drafted > accepted);
 }
+
+/* Tensor parallelism on the host backend's ranks (RADIANCE_HOST_DEVICES): the GDP and SDSA heads,
+ * the experts, the shared expert's and the dense FFN's hidden width (NemoChonkRelu2Mlp, ff / world
+ * a rank) split, partial products summed by all-reduces. A checkpoint whose GDP heads (4) and MLP
+ * widths (512) split over four ranks. At two and four ranks:
+ *   - MTP speculation returns that run's own greedy tokens, as at one rank;
+ *   - while a run's tokens are one rank's (the same context), each token's log-probability is one
+ *     rank's within rounding. The all-reduce sums partial products in another order, and this
+ *     random model turns that into a flipped near tie within two or three tokens on some prompts
+ *     (it does so with the MLPs replicated too), so the tokens themselves are not compared past
+ *     the first; a rank reading the wrong slice of a sharded weight moves the log-probabilities
+ *     by nats from the first token. */
+/* The worst gap over the shared prefixes, measured on this checkpoint: 0.13 at two ranks and 0.59
+ * at four with the MLPs sharded, 0.11 and 1.04 with them replicated (the trunk's other splits
+ * alone); a rank that skips the MLPs' reduce differs from the first token. */
+constexpr double kLpTol = 1.5;
+
+TEST(mistrallarge5_two_and_four_ranks_speculate_and_follow_one_rank) {
+    tiny::TempDir d("ml5_e2e_tp");
+    REQUIRE(d.ok());
+    const std::string ckpt = d / "nemochonk", rad = d / "nemochonk.rad";
+    REQUIRE(mkdir(ckpt.c_str(), 0755) == 0);
+    tiny::MistralLarge5 s;
+    s.gdp_heads = 4;
+    s.ffn = 512;
+    s.expert_ff = 512;
+    REQUIRE(tiny::write_mistrallarge5(ckpt, s));
+    std::string log;
+    REQUIRE_EQ(tiny::run({ RAD_E2E_CONVERT, ckpt, "-o", rad, "--recipe",
+                           std::string(RAD_E2E_RECIPES) + "/nemochonk-nano-native.recipe",
+                           "--kernels", "libref" },
+                         engine_env(), &log), 0);
+    constexpr int kN = 24;
+    const auto ps = prompts();
+    struct Run { std::vector<int32_t> t; std::vector<double> lp; };
+    auto run = [&](int tp, int spec, std::vector<Run>* out) {
+        Server srv;
+        srv.host_vram_mib = 2048;
+        std::vector<std::string> args = { "--num-speculative-tokens", std::to_string(spec),
+                                          "--no-prefix-cache", "--max-num-seqs", "1" };
+        std::vector<std::string> env;
+        if (tp > 1) {
+            args.insert(args.end(), { "--tp", std::to_string(tp) });
+            env.push_back("RADIANCE_HOST_DEVICES=" + std::to_string(tp));
+        }
+        REQUIRE(srv.start(rad, args, env));
+        out->clear();
+        for (const auto& p : ps) {
+            json body = greedy(p, kN);
+            body["n_probs"] = 1;
+            const json r = post_json(srv.port, body);
+            Run x;
+            x.t = tokens(r);
+            if (r.contains("completion_probabilities"))
+                for (const auto& e : r["completion_probabilities"])
+                    x.lp.push_back(e.value("logprob", 0.0));
+            out->push_back(std::move(x));
+        }
+        CHECK_EQ(srv.stop(), 0);
+    };
+    std::vector<Run> one;
+    run(1, 0, &one);
+    for (const auto& r : one) REQUIRE(r.t.size() == (size_t)kN && r.lp.size() == (size_t)kN);
+    for (int tp : { 2, 4 }) {
+        std::vector<Run> plain, spec;
+        run(tp, 0, &plain);
+        run(tp, 3, &spec);
+        double worst = 0.0;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            REQUIRE(plain[i].t.size() == (size_t)kN && plain[i].lp.size() == (size_t)kN);
+            if (spec[i].t != plain[i].t)
+                fprintf(stderr, "    tp %d prompt %zu\n      plain %s\n      spec  %s\n", tp, i,
+                        show(plain[i].t).c_str(), show(spec[i].t).c_str());
+            CHECK(spec[i].t == plain[i].t);
+            CHECK_EQ(plain[i].t[0], one[i].t[0]);
+            size_t same = 0;
+            for (; same < (size_t)kN && plain[i].t[same] == one[i].t[same]; ++same)
+                worst = std::max(worst, std::fabs(plain[i].lp[same] - one[i].lp[same]));
+            fprintf(stderr, "    tp %d prompt %zu: %zu of %d tokens one rank's\n", tp, i, same, kN);
+        }
+        fprintf(stderr, "    tp %d: worst log-probability gap to one rank over the shared prefixes %.3g\n",
+                tp, worst);
+        CHECK(worst < kLpTol);
+    }
+}

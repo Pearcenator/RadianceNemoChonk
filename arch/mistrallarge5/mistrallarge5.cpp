@@ -35,7 +35,7 @@
  * This file: the schedule, the metadata contract and its refusals, the wide residual's wiring, the
  * embedding, the head, and the checkpoint name map for all of them. The blocks are the GDP mixer
  * (rad_block_gdp.h, GdpQ), the sparse attention (rad_block_sdsa.h, Sdsa), the shortcut latent MoE
- * (rad_block_latent_moe.h, NemoChonkMoe) and the replicated clamped-relu^2 FFN (NemoChonkDense).
+ * (rad_block_latent_moe.h, NemoChonkMoe) and the tensor-parallel clamped-relu^2 FFN (NemoChonkDense).
  * The MTP head (`mtp_*`, `mtp_layers.0.*`; mtp_vision_io.md §1) is a serial drafter
  * (rad_block_ml5_mtp.h, Ml5Mtp) around one more Sdsa and NemoChonkMoe at layer index n_sub (72),
  * declared when the deployment speculates (rad_ctx_draft_head) and by rad-convert, which declares

@@ -327,22 +327,37 @@ TEST(mistrallarge5_moe_expert_window_and_latent_reduce_before_the_norm) {
             CHECK(find_w(b, nm_exp(1, base + ne - 1)) != nullptr);
             if (base > 0) CHECK(find_w(b, nm_exp(1, base - 1)) == nullptr);
             if (base + ne < 512) CHECK(find_w(b, nm_exp(1, base + ne)) == nullptr);
-            /* One collective, over the 768-wide latent, between the gather and the norm. */
-            REQUIRE_EQ(count_op(b, "all_reduce"), 1);
+            /* Two collectives: the 768-wide latent's between the gather and the norm, then the
+             * tensor-parallel shared expert's over the hidden width after its w2. */
+            REQUIRE_EQ(count_op(b, "all_reduce"), 2);
             const RecOp* ar = find_op(b, "all_reduce");
             CHECK_EQ(param(ar, "numel")->ival, 768);
             CHECK_EQ(pint(ar, "world_size"), world);
+            const RecOp* sar = nth_op(b, "all_reduce", 1);
+            CHECK_EQ(param(sar, "numel")->ival, 3072);
+            CHECK_EQ(pint(sar, "world_size"), world);
+            /* The shared expert, ff / world a rank: w1 row-sharded, w2 column-sharded. */
+            const RecWeight* su = find_w(b, "blk.1.ffn_up_shexp.weight");
+            const RecWeight* sd = find_w(b, "blk.1.ffn_down_shexp.weight");
+            REQUIRE(su != nullptr && sd != nullptr);
+            CHECK_EQ((int)su->d.shard, (int)RAD_SHARD_ROW);
+            CHECK_EQ((int)sd->d.shard, (int)RAD_SHARD_COL);
+            CHECK_EQ(su->d.shape[0], (int64_t)4096 / world);
+            CHECK_EQ(sd->d.shape[1], (int64_t)4096 / world);
             g_moe = &r;
             auto kits = step_kits(b);
             for (const auto& k : kits) {
                 auto v = run_passes(b, moe_step, { k.get() }, rank, world);
                 CHECK_PASSES(b, v);
                 const std::vector<std::string> got = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(got, "all_reduce"), 1);
+                CHECK_EQ(count_issued(got, "all_reduce"), 2);
                 const auto at = std::find(got.begin(), got.end(), "all_reduce") - got.begin();
                 REQUIRE(at > 0 && (size_t)at + 1 < got.size());
                 CHECK_EQ(got[(size_t)at - 1], std::string("moe_gather"));
                 CHECK_EQ(got[(size_t)at + 1], std::string("rmsnorm"));
+                const auto at2 = std::find(got.begin() + at + 1, got.end(), "all_reduce") - got.begin();
+                REQUIRE((size_t)at2 < got.size());
+                CHECK_EQ(got[(size_t)at2 - 1], std::string("gemm_nt"));   /* the shared w2 */
             }
         }
     /* 512 experts do not split evenly over three ranks. */
