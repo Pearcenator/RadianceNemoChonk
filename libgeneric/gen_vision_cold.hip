@@ -2,6 +2,7 @@
  * layernorm, grid_embed, grid_embed_aa, grid_embed_cpe, grid_embed_hw, posemb_resample.
  * Shared across gfx9/gfx11/gfx12. */
 #include "gen_common.h"
+#include "gen_chain.h"
 #include <cmath>
 #include <cstdint>
 
@@ -30,10 +31,13 @@ __device__ __forceinline__ float ldw(const void* p, uint32_t i) {
 __device__ __forceinline__ float ldx(const unsigned short* p, uint32_t i) { return bf16_to_f32(p[i]); }
 __device__ __forceinline__ float ldx(const float* p, uint32_t i) { return p[i]; }
 
-template <bool WF32, typename TX>
+/* CH r4dchain: the chained form a decode or verify step takes (gen_chain.h); x is read by vector
+ * loads only, so the wait skips the scalar cache. */
+template <bool WF32, typename TX, class CH = GenUnchained>
 __global__ __launch_bounds__(kThr) void layernorm_kernel(
     const TX* __restrict__ x, const void* __restrict__ w, const void* __restrict__ b,
     unsigned short* __restrict__ y, uint32_t n, float eps, uint32_t x_ld, uint32_t y_ld) {
+    if constexpr (CH::on) gen_chain_wait_vec();
     __shared__ float lds[kThr / 32];
     const uint32_t m = blockIdx.x;
     const TX* __restrict__ xr = x + (size_t)m * x_ld;
@@ -52,6 +56,7 @@ __global__ __launch_bounds__(kThr) void layernorm_kernel(
         if (b) v += ldw<WF32>(b, i);
         yr[i] = f32_to_bf16(v);
     }
+    if constexpr (CH::on) gen_chain_done();
 }
 
 template <bool TF32>
@@ -318,10 +323,16 @@ extern "C" int gen_rad_layernorm(const RadArgs* a, RadStream stream) {
     if (x_ld < 0 || y_ld < 0) return GEN_NO(RAD_E_STRIDE);
     if (M <= 0 || My < M) return GEN_NO(RAD_E_SHAPE);
     const float eps = (float)gen_getf(a, "eps", 1e-5);
-#define GEN_LN(WF, TX)                                                                             \
-    return GEN_EMIT(stream, (layernorm_kernel<WF, TX>), dim3((uint32_t)M), dim3(kThr), 0,          \
+    const bool ch = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(M);
+#define GEN_LN_K(WF, TX, CH)                                                                       \
+    return GEN_EMIT(stream, (layernorm_kernel<WF, TX, CH>), dim3((uint32_t)M), dim3(kThr), 0,      \
                     (const TX*)gen_p(x), gen_p(w), gen_p(b), (unsigned short*)gen_wp(y),           \
                     (uint32_t)n, eps, (uint32_t)x_ld, (uint32_t)y_ld)
+#define GEN_LN(WF, TX)                                                                             \
+    do {                                                                                           \
+        if (ch) GEN_LN_K(WF, TX, r4dchain);                                                        \
+        GEN_LN_K(WF, TX, GenUnchained);                                                            \
+    } while (0)
     if (x->dtype == RAD_F32) {
         if (w->dtype == RAD_F32) GEN_LN(true, float);
         GEN_LN(false, float);
@@ -329,6 +340,7 @@ extern "C" int gen_rad_layernorm(const RadArgs* a, RadStream stream) {
     if (w->dtype == RAD_F32) GEN_LN(true, unsigned short);
     GEN_LN(false, unsigned short);
 #undef GEN_LN
+#undef GEN_LN_K
 }
 
 extern "C" int gen_rad_grid_embed(const RadArgs* a, RadStream stream) {

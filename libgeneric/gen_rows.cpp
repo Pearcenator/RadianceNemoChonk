@@ -2474,6 +2474,7 @@ extern "C" int rad_kernel_chain(int i) {
         "kda_update_k128_v128_bf16",
         "kv_store_bf16",
         "kv_store_i8",
+        "layernorm_bf16",
         "logit_rerank_i8",
         "logit_rerank_iqr",
         "logit_softcap_bf16",
