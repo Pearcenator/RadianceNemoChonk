@@ -1638,7 +1638,7 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
     if ((long)cap > sc_lim) cap = (int)sc_lim;
 
     /* NemoChonk with scratch: the row over many blocks; without, the single-block kernel. */
-    if (batched && sel_split(M, (long)bt->shape[1], bs, win) && a->scratch &&
+    if (batched && scores && sel_split(M, (long)bt->shape[1], bs, win) && a->scratch &&
         a->scratch_bytes >= M * sp_stride(sp_cmax((long)bt->shape[1], bs)) * 4) {
         for (long g0 = 0; g0 < M; g0 += kSpGroup) {
             const long gm = std::min(M - g0, (long)kSpGroup);
