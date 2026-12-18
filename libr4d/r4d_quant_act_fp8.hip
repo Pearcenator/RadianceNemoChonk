@@ -58,6 +58,11 @@ __device__ __forceinline__ float ue8m0_ceil(float raw) {
     return __uint_as_float(e);
 }
 
+/* The `live` row count, through the vector path (see quant_act_fp8_body). */
+__device__ __forceinline__ int32_t live_rows(const int32_t* live) {
+    return __hip_atomic_load(live, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
 template <bool ROT, bool I8 = false, bool CHAIN = false, uint32_t SUB = 1, bool UE8M0 = false>
 __device__ __forceinline__ void quant_act_fp8_body(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
@@ -66,8 +71,10 @@ __device__ __forceinline__ void quant_act_fp8_body(
     static_assert(SUB == 1 || (SUB == 2 && I8), "a 256 group is the int8 quantiser's");
     if (CHAIN) r4d_chain_wait_vec();
     const uint32_t row = blockIdx.x;
-    /* A row at or past the live count (the `live` operand) is left unwritten. */
-    if (live && (int32_t)row >= *live) nkb = 0;
+    /* A row at or past the live count (the `live` operand) is left unwritten. The count is a
+     * launch in front's output, read by an atomic (a vector load) because the chained wait above
+     * leaves the scalar cache alone (r4d_chain_wait_vec, tests/chain_scalar_audit.py). */
+    if (live && (int32_t)row >= live_rows(live)) nkb = 0;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const size_t xrow = (size_t)row * x_ld;
     const size_t qrow = (size_t)row * q_ld;
@@ -142,7 +149,7 @@ __device__ __forceinline__ void quant_act_fp8_g32_body(
     const int32_t* __restrict__ live) {
     if (CHAIN) r4d_chain_wait_vec();
     const uint32_t row = blockIdx.x;
-    if (live && (int32_t)row >= *live) nkb = 0;     /* past the live count: unwritten */
+    if (live && (int32_t)row >= live_rows(live)) nkb = 0;   /* past the live count: unwritten */
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const uint32_t sub = lane >> 3, slane = lane & 7u;
     const size_t xrow = (size_t)row * x_ld;
