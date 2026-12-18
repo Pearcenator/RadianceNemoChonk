@@ -65,6 +65,7 @@
  */
 #include "ref_common.h"
 #include "ref_ops.h"
+#include "rad_pexp.h"
 #include "rad_gdp_anchor.h"
 
 #include <algorithm>
@@ -467,6 +468,35 @@ int ref_gdp_chunk(const RadArgs* a, RadStream) {
  * one rounding to y's dtype, where the act_mul -> rmsnorm -> mul_weight chain it replaces rounds
  * four times. The gain is per element across all heads ([heads * head_v], used raw). z may be a
  * column slice of a wider row (the gate part of the fused input GEMM's output). */
+/* gdp_o_norm's arithmetic, shared with libavx and libr4d to the bit (docs/OPS.md):
+ *   x_i  = o_i * silu(z_i), silu on rad_pexpf (abi/rad_pexp.h), not the double exp, so the card
+ *          computes it at f32 rate and still agrees on every bit
+ *   ss   = sum x_i^2 over the head in a lane order: chunk c = columns 8c .. 8c + 7 (cut at V) is
+ *          lane c, summed in column order from 0; the P lanes (P the power of two covering the
+ *          chunks) then combine as an xor butterfly, offsets P / 2 down to 1, whose lane 0 is ss
+ *   y_i  = round((x_i * s) * w_i), s = 1 / sqrt(ss / V + eps) */
+static float gdp_o_ss(const float* x, int64_t V) {
+    enum { kLanes = 128 };   /* V <= 1024 */
+    float p[kLanes];
+    const int64_t chunks = (V + 7) / 8;
+    int64_t P = 1;
+    while (P < chunks) P *= 2;
+    for (int64_t c = 0; c < P; ++c) {
+        float acc = 0.0f;
+        for (int64_t i = 8 * c; i < 8 * c + 8 && i < V; ++i) {
+            const float sq = x[i] * x[i];
+            acc = acc + sq;
+        }
+        p[c] = acc;
+    }
+    for (int64_t off = P / 2; off >= 1; off /= 2) {
+        float q[kLanes];
+        for (int64_t j = 0; j < P; ++j) q[j] = p[j] + p[j ^ off];
+        for (int64_t j = 0; j < P; ++j) p[j] = q[j];
+    }
+    return p[0];
+}
+
 int ref_gdp_o_norm(const RadArgs* a, RadStream) {
     if (!have(a, 4)) return RAD_E_INVAL;
     const RadTensor *z = &a->t[0], *o = &a->t[1], *w = &a->t[2], *y = &a->t[3];
@@ -485,12 +515,8 @@ int ref_gdp_o_norm(const RadArgs* a, RadStream) {
         const int64_t zb = rowoff(z, r, n) + h * V * zs, ob = rowoff(o, r, n) + h * V * os;
         const int64_t yb = rowoff(y, r, n) + h * V * ys;
         float x[kMaxV];
-        float ss = 0.0f;
-        for (int64_t i = 0; i < V; ++i) {
-            x[i] = ldt(o, ob + i * os) * act_silu(ldt(z, zb + i * zs));
-            ss += x[i] * x[i];
-        }
-        const float sc = 1.0f / std::sqrt(ss / (float)V + eps);
+        for (int64_t i = 0; i < V; ++i) x[i] = ldt(o, ob + i * os) * rad_psilu(ldt(z, zb + i * zs));
+        const float sc = 1.0f / std::sqrt(gdp_o_ss(x, V) / (float)V + eps);
         for (int64_t i = 0; i < V; ++i)
             stt(y, yb + i * ys, x[i] * sc * ldt(w, (h * V + i) * ws));
     }

@@ -10,23 +10,26 @@
  *
  * The arithmetic and every rounding point are libref's (ref_ple.cpp depthwise_causal_conv,
  * ref_gdp.cpp ref_gdp_o_norm), in the same order: libr4d builds -ffp-contract=off, so `acc + v * w`
- * is a multiply then an add, as there. The one transcendental, silu's exp, is libref's to the bit:
- * rad_host::exp is (float)exp((double)x), and so is dexp() here (the device's double exp is
- * faithful, so the f32 it rounds to is the host's). gdp_o_norm's sum of squares over a head is
- * libref's left-to-right sum too (through LDS, by one lane of the head's group). Both are therefore
+ * is a multiply then an add, as there. The conv's silu is libref's act_silu, whose exp is
+ * rad_host::exp, (float)exp((double)x): dexp() here (the device's double exp is faithful, so the
+ * f32 it rounds to is the host's), taken only near a bf16 rounding boundary (silu_add_bf16).
+ * gdp_o_norm's silu is defined on rad_pexpf (abi/rad_pexp.h), an f32 exp of plain multiplies and
+ * adds that host and card compute alike, and its sum of squares in libref's lane order (eight-
+ * column chunks, then an xor butterfly), which shuffles reproduce. Both are therefore
  * bit-identical to libref, the conv's window included (tests/gdp_device_test.cpp counts any
  * element that is not).
  *
  * Both are memory-bound. The conv gives each thread eight consecutive channels (16-byte loads of x
  * and y, the 4 taps of each channel in registers) and walks a tile of 32 tokens with a three-row
  * shift register, so a token row is read once; the gate gives each (row, head) head_v / 8 lanes of
- * eight columns, one of which sums the head's squares in order from LDS. Each has a
+ * eight columns, which combine their sums of squares by shuffles. Each has a
  * one-element-a-thread form for operands the vector form's alignment does not fit.
  */
 #include <hip/hip_runtime.h>
 
 #include "r4d_args.h"
 #include "r4d_common.h"
+#include "rad_pexp.h"
 
 #include <cstdint>
 
@@ -233,46 +236,52 @@ struct NormArgs {
     float eps;
 };
 
-/* L lanes a (row, head), eight columns a lane: V = 8 L, the L lanes consecutive in one block. The
- * squares go to LDS and the group's first lane sums them left to right, libref's order, so the
- * scale is libref's to the bit; the sum is head_v dependent adds against a 16-byte load per lane,
- * and the waves of a block (32 / L heads each) run it side by side. */
+/* x = o * silu(z), silu on rad_pexpf: libref's to the bit at f32 rate (abi/rad_pexp.h). */
+__device__ __forceinline__ float gate_x(float o, float z) { return o * rad_psilu(z); }
+
+/* L lanes a (row, head), eight columns a lane: V = 8 L, the L lanes consecutive in one wave. Lane
+ * c holds chunk c of the head, so the sum of squares is libref's lane order as it stands: each
+ * lane sums its eight squares in column order, then the xor butterfly over the L lanes by
+ * shuffles (a + b is commutative bit for bit, so every lane of the group ends with lane 0's sum).
+ * No LDS, no barrier. */
 template <int L>
 __global__ __launch_bounds__(kNormThreads) void gdp_o_norm_v8_kernel(NormArgs a) {
-    __shared__ float sq[kNormThreads * 8];
-    __shared__ float scale[kNormThreads / L];
     const long long gid = (long long)blockIdx.x * kNormThreads + threadIdx.x;
     const long long item = gid / L;
-    const int lane = (int)(threadIdx.x % L), grp = (int)(threadIdx.x / L);
+    const int lane = (int)(threadIdx.x % L);
     const bool live = item < a.items;
     const long long r = live ? item / a.heads : 0;
     const int h = live ? (int)(item % a.heads) : 0;
     const long long col = (long long)h * a.V + lane * 8;
     float x[8];
+    float part = 0.0f;
+    float g[8];
     if (live) {
         const uint4 zq = *(const uint4*)(a.z + r * a.zld + col);
         const uint4 oq = *(const uint4*)(a.o + r * a.old + col);
+        const float4 g0 = *(const float4*)(a.w + col), g1 = *(const float4*)(a.w + col + 4);
+        g[0] = g0.x; g[1] = g0.y; g[2] = g0.z; g[3] = g0.w;
+        g[4] = g1.x; g[5] = g1.y; g[6] = g1.z; g[7] = g1.w;
         const uint32_t zw[4] = { zq.x, zq.y, zq.z, zq.w }, ow[4] = { oq.x, oq.y, oq.z, oq.w };
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            x[2 * i] = lo16(ow[i]) * silu(lo16(zw[i]));
-            x[2 * i + 1] = hi16(ow[i]) * silu(hi16(zw[i]));
+            x[2 * i] = gate_x(lo16(ow[i]), lo16(zw[i]));
+            x[2 * i + 1] = gate_x(hi16(ow[i]), hi16(zw[i]));
         }
 #pragma unroll
-        for (int i = 0; i < 8; ++i) sq[threadIdx.x * 8 + i] = x[i] * x[i];
+        for (int i = 0; i < 8; ++i) {
+            const float sq = x[i] * x[i];
+            part = part + sq;
+        }
     }
-    __syncthreads();
-    if (live && lane == 0) {
-        const float* p = sq + threadIdx.x * 8;
-        float ss = 0.0f;
-        for (int i = 0; i < L * 8; ++i) ss = ss + p[i];
-        scale[grp] = 1.0f / sqrtf(ss / (float)a.V + a.eps);
+    /* Every lane shuffles (a dead one holds +0 and its group is dead too: items are whole groups). */
+#pragma unroll
+    for (int off = L / 2; off >= 1; off /= 2) {
+        const float v = __shfl_xor(part, off);
+        part = part + v;
     }
-    __syncthreads();
     if (!live) return;
-    const float sc = scale[grp];
-    const float4 g0 = *(const float4*)(a.w + col), g1 = *(const float4*)(a.w + col + 4);
-    const float g[8] = { g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w };
+    const float sc = 1.0f / sqrtf(part / (float)a.V + a.eps);
     uint32_t out[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -281,37 +290,48 @@ __global__ __launch_bounds__(kNormThreads) void gdp_o_norm_v8_kernel(NormArgs a)
     *(uint4*)(a.y + r * a.yld + col) = make_uint4(out[0], out[1], out[2], out[3]);
 }
 
-/* Any head_v up to 1024 at any alignment: one wave a (row, head), a lane every 32nd column, the
- * squares in the wave's LDS row and summed in order by lane 0, the row read twice (the squares,
- * then the store) rather than held. */
+/* Any head_v up to 1024 at any alignment: one wave a (row, head). Lane j holds the chunks j,
+ * j + 32, j + 64, j + 96 (eight columns each, cut at V) -- libref's lanes j + 32 t -- so the
+ * butterfly's offsets of 32 and up pair chunks inside the thread and the rest are shuffles; lane 0
+ * then broadcasts. The row is read twice (the squares, then the store) rather than held. */
 constexpr int kWaveMaxV = 1024;
 __global__ __launch_bounds__(kNormThreads) void gdp_o_norm_wave_kernel(NormArgs a, long long wstride) {
-    __shared__ float sq[kNormThreads / 32][kWaveMaxV];
-    __shared__ float scale[kNormThreads / 32];
     const long long item = ((long long)blockIdx.x * kNormThreads + threadIdx.x) / 32;
-    const int lane = threadIdx.x & 31, wv = threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
     const bool live = item < a.items;
     const long long r = live ? item / a.heads : 0;
     const int h = live ? (int)(item % a.heads) : 0;
     const uint16_t* zr = a.z + r * a.zld + (long long)h * a.V;
     const uint16_t* orow = a.o + r * a.old + (long long)h * a.V;
+    const int chunks = (a.V + 7) / 8;
+    int P = 1;
+    while (P < chunks) P *= 2;
+    float p[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     if (live)
-        for (int i = lane; i < a.V; i += 32) {
-            const float xv = bf(orow[i]) * silu(bf(zr[i]));
-            sq[wv][i] = xv * xv;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int c = lane + 32 * t;
+            for (int i = 8 * c; i < 8 * c + 8 && i < a.V; ++i) {
+                const float xv = gate_x(bf(orow[i]), bf(zr[i]));
+                const float sq = xv * xv;
+                p[t] = p[t] + sq;
+            }
         }
-    __syncthreads();
-    if (live && lane == 0) {
-        float ss = 0.0f;
-        for (int i = 0; i < a.V; ++i) ss = ss + sq[wv][i];
-        scale[wv] = 1.0f / sqrtf(ss / (float)a.V + a.eps);
+    /* Offsets 64 and 32 inside the thread (lanes j + 32 t), as far as P reaches. */
+    float v;
+    if (P > 64)      v = (p[0] + p[2]) + (p[1] + p[3]);
+    else if (P > 32) v = p[0] + p[1];
+    else             v = p[0];
+    for (int off = (P < 32 ? P : 32) / 2; off >= 1; off /= 2) {
+        const float o = __shfl_xor(v, off);
+        v = v + o;
     }
-    __syncthreads();
+    const float ss = __shfl(v, 0);
     if (!live) return;
-    const float sc = scale[wv];
+    const float sc = 1.0f / sqrtf(ss / (float)a.V + a.eps);
     uint16_t* yr = a.y + r * a.yld + (long long)h * a.V;
     for (int i = lane; i < a.V; i += 32) {
-        const float xv = bf(orow[i]) * silu(bf(zr[i]));
+        const float xv = gate_x(bf(orow[i]), bf(zr[i]));
         yr[i] = rne(xv * sc * a.w[((long long)h * a.V + i) * wstride]);
     }
 }

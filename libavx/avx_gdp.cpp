@@ -381,8 +381,27 @@ AVX_KERNEL(gdp_chunk) {
     return RAD_OK;
 }
 
+/* ref_gdp.cpp gdp_o_ss's order: eight-column chunks summed in column order, the chunks then
+ * combined as an xor butterfly over the power of two covering them (lane 0's sum). */
+static float o_norm_ss(const float* x, int64_t V) {
+    float p[128];
+    const int64_t chunks = (V + 7) / 8;
+    int64_t P = 1;
+    while (P < chunks) P *= 2;
+    for (int64_t c = 0; c < P; ++c) {
+        float acc = 0.0f;
+        for (int64_t i = 8 * c; i < 8 * c + 8 && i < V; ++i) acc += x[i] * x[i];
+        p[c] = acc;
+    }
+    for (int64_t off = P / 2; off >= 1; off /= 2)
+        for (int64_t j = 0; j < off; ++j) p[j] = p[j] + p[j + off];
+    return p[0];
+}
+
 /* The GDP output gate, ref_gdp_o_norm's arithmetic: per row and head, x = o * silu(z) in f32, the
- * RMS over head_v, then x * (1/rms) * w, rounded once. A row is widened whole (in_row), so the
+ * RMS over head_v (its sum of squares in libref's lane order), then x * (1/rms) * w, rounded
+ * once; silu is this unit's vector exp, not libref's rad_pexpf, so it is libref's within the
+ * check's tolerance rather than to the bit. A row is widened whole (in_row), so the
  * heads of a row share one pass over z and o. */
 AVX_KERNEL(gdp_o_norm) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
@@ -419,7 +438,7 @@ AVX_KERNEL(gdp_o_norm) {
             for (; i + VF_N <= V; i += VF_N)
                 vf_storeu(x + i, vf_mul(vf_loadu(oh + i), vf_silu(vf_loadu(zh + i))));
             for (; i < V; ++i) x[i] = oh[i] * (zh[i] / (1.0f + sc_exp(-zh[i])));
-            const float sc = 1.0f / std::sqrt(row_sumsq(x, V) / (float)V + eps);
+            const float sc = 1.0f / std::sqrt(o_norm_ss(x, V) / (float)V + eps);
             const vf vs = vf_set1(sc);
             i = 0;
             for (; i + VF_N <= V; i += VF_N)

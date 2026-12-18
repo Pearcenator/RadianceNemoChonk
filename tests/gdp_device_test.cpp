@@ -746,8 +746,8 @@ void perf(const KernelPlugin& r4d) {
     std::printf("\ntiming (us a launch, mean of 20 after one warm-up):\n");
     const RadKernelInfo* ck = r4d.row("gdp_chunk_k128_c64_bf16");
     const RadKernelInfo* uk = r4d.row("gdp_update_k128_bf16");
-    /* 24 heads at TP1, 12 at TP2, 6 at TP4; 40 a wider model. */
-    for (int H : { 24, 12, 6, 40 }) {
+    /* 24 heads at TP1, 12 at TP2, 8 at TP3, 6 at TP4; 40 a wider model. */
+    for (int H : { 24, 12, 8, 6, 40 }) {
         for (int M : { 512, 2048 }) {
             Case c{ "perf", true, { M } };
             c.H = H;
@@ -791,12 +791,12 @@ void perf(const KernelPlugin& r4d) {
     const RadKernelInfo* mw = r4d.row("mul_weight_bf16");
     if (cv_new && cv_old && on_new && am && rn && mw) {
         std::printf("  the mixer's conv and output gate: libgeneric (before) -> libr4d (after)\n");
-        for (int H : { 24, 12 }) {
+        for (int H : { 24, 12, 6 }) {
             const int n = 3, V = 64;
             const int conv = H * K + H * n * K + H * n * V, zd = H * V, inw = conv + zd;
             struct P { const char* what; std::vector<int> len; int mode; };
             const P shapes[] = { { "decode 1 seq", { 1 }, 1 }, { "decode 2 seqs", { 1, 1 }, 1 },
-                                 { "verify 2 x 4 rows", { 4, 4 }, 1 }, { "prefill 512", { 512 }, 0 },
+                                 { "verify 1 x 4 rows", { 4 }, 1 }, { "verify 2 x 4 rows", { 4, 4 }, 1 }, { "prefill 512", { 512 }, 0 },
                                  { "prefill 2048", { 2048 }, 0 } };
             for (const P& sh : shapes) {
                 ConvCase cc{ sh.what, sh.len, sh.mode, std::vector<int>(sh.len.size(), 1) };

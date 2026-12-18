@@ -29,6 +29,7 @@
 #include "rad_yarn.h"
 #include "gdp_golden.h"
 #include "rad_gdp_anchor.h"
+#include "rad_pexp.h"
 #include "sdsa_golden.h"   /* tests/gen/mk_sdsa_golden.py */
 
 #include <algorithm>
@@ -5250,6 +5251,30 @@ TEST(op_wres) {
  * wres_read and rmsnorm -- in bf16, with and without the write, one port and two: the streams
  * byte-identical, every output within one bf16 ulp (the one allowed difference is the order of
  * the norm's sum of squares), and nearly all of them identical. */
+/* abi/rad_pexp.h's f32 exp, which gdp_o_norm's silu is defined on: within one f32 ulp of the
+ * correctly rounded exp at every 2^-12 step of the normal range, +inf and +0 past its ends as
+ * (float)exp((double)x) gives, a NaN kept NaN, and exp(0) exactly 1. */
+TEST(pexp_matches_the_double_exp) {
+    auto ord = [](float f) { int32_t i; std::memcpy(&i, &f, 4); return i < 0 ? -(int64_t)(i & 0x7fffffff) : (int64_t)i; };
+    int64_t worst = 0, far = 0;
+    for (double x = -104.0; x <= 89.0; x += 1.0 / 4096) {
+        const float xf = (float)x, got = rad_pexpf(xf), want = (float)std::exp((double)xf);
+        if (std::fpclassify(want) != FP_NORMAL) {
+            if (want == 0.0f || std::isinf(want)) CHECK(got == want || std::fpclassify(got) == FP_SUBNORMAL);
+            continue;
+        }
+        const int64_t d = std::llabs(ord(got) - ord(want));
+        worst = std::max(worst, d);
+        far += d > 1;
+    }
+    CHECK_EQ(far, (int64_t)0);
+    CHECK(worst <= 1);
+    CHECK(rad_pexpf(0.0f) == 1.0f && rad_pexpf(-0.0f) == 1.0f);
+    CHECK(std::isinf(rad_pexpf(100.0f)) && rad_pexpf(-200.0f) == 0.0f);
+    CHECK(std::isnan(rad_pexpf(std::nanf(""))));
+    CHECK(rad_psilu(0.0f) == 0.0f && rad_psilu(-200.0f) == -0.0f);
+}
+
 TEST(op_wres_junction) {
     const int64_t M = 3, n = 3001, s = 3, hn = s * n;
     const double mf = 0.1, eps = 1e-5;
