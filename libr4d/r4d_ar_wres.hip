@@ -200,7 +200,7 @@ extern "C" int r4d_ar_wres_write_read_rmsnorm(const RadArgs* a, long peer_scratc
 #define R4D_ARW_S(V, P)                                                                            \
     do {                                                                                           \
         if (!hq8) R4D_ARW_C(V, P, 0);                                                              \
-        else if (A.qsub == 2) R4D_ARW_C(V, P, 2);                                                  \
+        else if (L.qsub == 2) R4D_ARW_C(V, P, 2);                                                  \
         else R4D_ARW_C(V, P, 1);                                                                   \
     } while (0)
     if (L.v8) { if (L.ports == 2) R4D_ARW_S(8, 2); else R4D_ARW_S(8, 1); }
@@ -259,7 +259,7 @@ extern "C" int r4d_ar_wres_write_read_rmsnorm_4rank(
 #define R4D_ARW4_S(V, P)                                                                           \
     do {                                                                                           \
         if (!hq8) R4D_ARW4_C(V, P, 0);                                                             \
-        else if (A.qsub == 2) R4D_ARW4_C(V, P, 2);                                                 \
+        else if (L.qsub == 2) R4D_ARW4_C(V, P, 2);                                                 \
         else R4D_ARW4_C(V, P, 1);                                                                  \
     } while (0)
     if (L.v8) { if (L.ports == 2) R4D_ARW4_S(8, 2); else R4D_ARW4_S(8, 1); }

@@ -51,10 +51,11 @@ struct WrnArgs {
     uint16_t* s; const void* r[2]; const float* g[2]; uint16_t* y[2];
     uint8_t* q[2]; float* qs[2];
     long n, uld, u2ld, sld, yld[2], qld[2], qsld[2], gst[2];
-    int ns, write, wbf16, rbf16, pbf16[2], qsub;
+    int ns, write, wbf16, rbf16, pbf16[2];
     long wst, rst, pst[2];
     float mf, eps;
 };
+static_assert(sizeof(WrnArgs) == 280, "WrnArgs must remain padding-free for recorded-pass comparison");
 
 __device__ __forceinline__ void unpack8(uint4 q, float* v) {
     const uint32_t w[4] = { q.x, q.y, q.z, q.w };
@@ -312,6 +313,7 @@ struct WrnLaunch {
     long long rows = 0;
     bool v8 = false;
     int ports = 1;
+    int qsub = 0;
 };
 
 inline int wrn_coef_operand(const RadTensor* t, int ns, int* is_bf16, long* st) {
@@ -463,7 +465,7 @@ inline int wrn_parse_hq8(const RadArgs* a, WrnLaunch* L) {
         L->A.qld[p] = (long)qld;
         L->A.qsld[p] = (long)sld;
     }
-    L->A.qsub = (int)(grp / 128);
+    L->qsub = (int)(grp / 128);
     return RAD_OK;
 }
 

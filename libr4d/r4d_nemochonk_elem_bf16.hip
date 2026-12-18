@@ -510,7 +510,7 @@ extern "C" int r4d_rad_wres_write_read_rmsnorm_had_quant_i8g(const RadArgs* a, R
         else R4D_WRNQ(V, P, 1, R4dUnchained, SUB);                                                 \
     } while (0)
 #define R4D_WRNQ_S(V, P)                                                                           \
-    do { if (A.qsub == 2) R4D_WRNQ_C(V, P, 2); else R4D_WRNQ_C(V, P, 1); } while (0)
+    do { if (L.qsub == 2) R4D_WRNQ_C(V, P, 2); else R4D_WRNQ_C(V, P, 1); } while (0)
     if (v8) { if (ports == 2) R4D_WRNQ_S(8, 2); else R4D_WRNQ_S(8, 1); }
     else    { if (ports == 2) R4D_WRNQ_S(1, 2); else R4D_WRNQ_S(1, 1); }
 #undef R4D_WRNQ_S
