@@ -6556,6 +6556,17 @@ extern "C" int rad_kernel_chain(int i) {
         "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16",
         "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8",
         "idx_score_bf16", "dfly_sel_i32", "gate_mul_bf16", "had_quant_act_i8g",
+        /* NemoChonk-Nano's (mistrallarge5) decode pass, the rows only it issues: the clamped
+         * relu^2, the wide-residual junction, the GDP recurrent update and its gated norm (their
+         * decode and verify launches; prefill stays plain). Chained on two R9700 (TP2, vision
+         * tower in host memory), the step went from 13.52 to 12.76 ms without a drafter. ple_conv_w4_bf16 and moe_gemm_mxfp4a8
+         * stay out: GLM5-Next, Qwen4exp and ERNIE 5.5 issue them too and chain always, unmeasured
+         * with them chained. */
+        "relu2_clamped_bf16", "wres_write_read_rmsnorm_bf16",
+        "gdp_update_k128_bf16", "gdp_o_norm_bf16",
+        /* ...and its sparse-attention layers' query quantiser and attention (the indexer's
+         * score, select and store stay out: ERNIE 5.5 issues them too) */
+        "dsa_quant_pow2_e4m3", "mqa_attn_sparse_h256_bf16",
 };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;

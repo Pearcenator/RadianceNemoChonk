@@ -20,6 +20,7 @@
  */
 #include "r4d_common.h"
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_plugin.h"
 #include "r4d_emit.h"
 
@@ -82,7 +83,7 @@ long rows_of_n(const RadTensor* t, long n, Rows* r) {
 /* VEC: n % 128 == 0 with every row's x 8-byte and q 4-byte aligned, four values a lane a step;
  * otherwise one value a lane a step. */
 template <bool VEC>
-__global__ __launch_bounds__(128) void dsa_quant_pow2_kernel(
+__device__ __forceinline__ void dsa_quant_pow2_body(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     Rows xr, Rows qr, Rows sr, int M, int n, float floor_amax) {
     const int lane = (int)threadIdx.x & 31;
@@ -116,6 +117,17 @@ __global__ __launch_bounds__(128) void dsa_quant_pow2_kernel(
     } else {
         for (int d = lane; d < n; d += 32) qp[d] = code1(bf16_to_f32(xp[d]), inv);
     }
+}
+
+/* CH `r4dchain`: the chained form (r4d_chain.h), which a decode or verify step takes; the
+ * wrapper brackets the body (whose surplus waves return early) so every block reaches the done. */
+template <bool VEC, class CH>
+__global__ __launch_bounds__(128) void dsa_quant_pow2_kernel(
+    const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
+    Rows xr, Rows qr, Rows sr, int M, int n, float floor_amax) {
+    if (CH::on) r4d_chain_wait();
+    dsa_quant_pow2_body<VEC>(x, q, s, xr, qr, sr, M, n, floor_amax);
+    if (CH::on) r4d_chain_done();
 }
 
 /* ====================================================================== kv_store_fp8ds */
@@ -188,13 +200,15 @@ extern "C" int r4d_rad_dsa_quant_pow2(const RadArgs* a, RadStream s) {
                      xr.piece % 4 == 0 && ((uintptr_t)q->data & 3) == 0 && qr.rs % 4 == 0 &&
                      qr.piece % 4 == 0;
     const dim3 grid((unsigned)((M + 3) / 4));
-    if (vec)
-        return R4D_EMIT(s, dsa_quant_pow2_kernel<true>, grid, dim3(128), 0,
-                        (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data, xr, qr, sr,
-                        (int)M, (int)n, (float)fl);
-    return R4D_EMIT(s, dsa_quant_pow2_kernel<false>, grid, dim3(128), 0,
-                    (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data, xr, qr, sr,
-                    (int)M, (int)n, (float)fl);
+    /* The chained form at decode and verify heights. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+#define R4D_DQ(V, CH)                                                                              \
+    R4D_EMIT(s, (dsa_quant_pow2_kernel<V, CH>), grid, dim3(128), 0, (const uint16_t*)x->data,     \
+             (uint8_t*)q->data, (float*)sc->data, xr, qr, sr, (int)M, (int)n, (float)fl)
+    const int rc = vec ? (ch ? R4D_DQ(true, r4dchain) : R4D_DQ(true, R4dUnchained))
+                       : (ch ? R4D_DQ(false, r4dchain) : R4D_DQ(false, R4dUnchained));
+#undef R4D_DQ
+    return rc;
 }
 
 extern "C" int r4d_rad_kv_store_fp8ds(const RadArgs* a, RadStream s) {

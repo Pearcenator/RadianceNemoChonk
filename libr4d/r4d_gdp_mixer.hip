@@ -28,6 +28,7 @@
 #include <hip/hip_runtime.h>
 
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "rad_pexp.h"
 
@@ -245,7 +246,7 @@ __device__ __forceinline__ float gate_x(float o, float z) { return o * rad_psilu
  * shuffles (a + b is commutative bit for bit, so every lane of the group ends with lane 0's sum).
  * No LDS, no barrier. */
 template <int L>
-__global__ __launch_bounds__(kNormThreads) void gdp_o_norm_v8_kernel(NormArgs a) {
+__device__ __forceinline__ void gdp_o_norm_v8_body(NormArgs a) {
     const long long gid = (long long)blockIdx.x * kNormThreads + threadIdx.x;
     const long long item = gid / L;
     const int lane = (int)(threadIdx.x % L);
@@ -288,6 +289,15 @@ __global__ __launch_bounds__(kNormThreads) void gdp_o_norm_v8_kernel(NormArgs a)
         out[i] = (uint32_t)rne(x[2 * i] * sc * g[2 * i]) |
                  ((uint32_t)rne(x[2 * i + 1] * sc * g[2 * i + 1]) << 16);
     *(uint4*)(a.y + r * a.yld + col) = make_uint4(out[0], out[1], out[2], out[3]);
+}
+
+/* CH `r4dchain`: the chained form (r4d_chain.h), which a decode or verify step takes; the wrapper
+ * brackets the body (whose dead lanes return early) so every block reaches the done. */
+template <int L, class CH>
+__global__ __launch_bounds__(kNormThreads) void gdp_o_norm_v8_kernel(NormArgs a) {
+    if (CH::on) r4d_chain_wait();
+    gdp_o_norm_v8_body<L>(a);
+    if (CH::on) r4d_chain_done();
 }
 
 /* Any head_v up to 1024 at any alignment: one wave a (row, head). Lane j holds the chunks j,
@@ -429,8 +439,14 @@ extern "C" int r4d_rad_gdp_o_norm(const RadArgs* a, RadStream stream) {
                     al16(y->data) && wst == 1 && r4d_aligned(w->data, 16);
     if (v8) {
         const unsigned g = blocks(na.items * L, kNormThreads);
+        /* The chained form at decode and verify heights; the wave form stays plain. */
+        const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
         switch (L) {
-#define R4D_ON(Lv) case Lv: hipLaunchKernelGGL(gdp_o_norm_v8_kernel<Lv>, dim3(g), dim3(kNormThreads), 0, (hipStream_t)stream, na); break;
+#define R4D_ON(Lv)                                                                                 \
+    case Lv:                                                                                       \
+        if (ch) hipLaunchKernelGGL((gdp_o_norm_v8_kernel<Lv, r4dchain>), dim3(g), dim3(kNormThreads), 0, (hipStream_t)stream, na); \
+        else    hipLaunchKernelGGL((gdp_o_norm_v8_kernel<Lv, R4dUnchained>), dim3(g), dim3(kNormThreads), 0, (hipStream_t)stream, na); \
+        break;
         R4D_ON(1) R4D_ON(2) R4D_ON(4) R4D_ON(8) R4D_ON(16) R4D_ON(32)
 #undef R4D_ON
         default: return R4D_NO(RAD_E_SHAPE);

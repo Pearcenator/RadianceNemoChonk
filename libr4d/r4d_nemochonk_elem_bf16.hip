@@ -22,6 +22,10 @@
  * (row, column group) with a grid-stride loop, so a routed step's 10 x tokens rows (past
  * gridDim.y's 65535) need no second form.
  *
+ * relu2_clamped and the junction have chained forms (r4d_chain.h), chosen at decode heights: a
+ * NemoChonk decode step issues them about 130 times between chained GEMMs and reductions, each
+ * of which would otherwise keep the packet processor's barrier on both sides.
+ *
  * The wide-residual coefficients are per-layer constants (spec skeleton.md §3): one logit a stream,
  * at most 8 streams, read and turned into a bf16-rounded factor by each thread -- three to sixteen
  * transcendentals against a row of 3 x 3072 loads is noise, and it keeps the launch a single
@@ -30,6 +34,7 @@
 #include <hip/hip_runtime.h>
 
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 
 #include <cmath>
@@ -39,6 +44,9 @@
 namespace {
 
 constexpr int kThreads = 256;
+/* The most rows a chained launch takes: a verify step's routed rows (1 + 3 tokens, ten experts a
+ * token) and every junction of a decode or verify step. */
+constexpr long kChainRows = 64;
 constexpr int kMaxStreams = 8;   /* ref_wres.cpp's kMaxStreams */
 
 /* bf16 rounding exactly as the host's rad_f32_to_bf16 (st_dt): nearest even, a NaN kept NaN. */
@@ -62,10 +70,11 @@ __device__ __forceinline__ float relu2c(float v, float limit, float inv, int rou
     return t * t;
 }
 
-template <int V>
+template <int V, class CH>
 __global__ __launch_bounds__(kThreads) void relu2_clamped_kernel(
     const uint16_t* x, uint16_t* y, long rows, long n, long xld,
     long yld, float limit, float inv, int round) {
+    if (CH::on) r4d_chain_wait();
     const long groups = n / V, total = rows * groups;
     for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < total;
          i += (long)gridDim.x * kThreads) {
@@ -85,6 +94,7 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_kernel(
             y[r * yld + c] = rne(relu2c(bf(x[r * xld + c]), limit, inv, round));
         }
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* ================================================================== wres_read */
@@ -238,8 +248,9 @@ __device__ __forceinline__ uint4 pack8(const uint16_t* o) {
                       (uint32_t)o[4] | ((uint32_t)o[5] << 16), (uint32_t)o[6] | ((uint32_t)o[7] << 16));
 }
 
-template <int V, int PORTS, int C>
+template <int V, int PORTS, int C, class CH>
 __global__ __launch_bounds__(kWrnMaxThreads) void wres_wrn_kernel(WrnArgs A) {
+    if (CH::on) r4d_chain_wait();
     __shared__ float cf[4][kMaxStreams];   /* beta, gamma, a (port 0), a (port 1) */
     __shared__ float red[PORTS][kWrnMaxThreads];
     const int j = threadIdx.x, B = blockDim.x;
@@ -423,6 +434,7 @@ __global__ __launch_bounds__(kWrnMaxThreads) void wres_wrn_kernel(WrnArgs A) {
             }
         }
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* A flat grid over `total` work items: enough blocks to fill the card several times over, the
@@ -472,14 +484,15 @@ extern "C" int r4d_rad_relu2_clamped(const RadArgs* a, RadStream stream) {
     int ex = 0;
     const float inv = std::frexp(lf, &ex) == 0.5f && ex > -125 && ex < 126 ? std::ldexp(1.0f, 1 - ex)
                                                                          : 0.0f;
-    if (v8)
-        hipLaunchKernelGGL(relu2_clamped_kernel<8>, dim3(grid_for(total)), dim3(kThreads), 0,
-                           (hipStream_t)stream, (const uint16_t*)x->data, (uint16_t*)y->data,
-                           (long)rows, (long)n, (long)xld, (long)yld, lf, inv, round);
-    else
-        hipLaunchKernelGGL(relu2_clamped_kernel<1>, dim3(grid_for(total)), dim3(kThreads), 0,
-                           (hipStream_t)stream, (const uint16_t*)x->data, (uint16_t*)y->data,
-                           (long)rows, (long)n, (long)xld, (long)yld, lf, inv, round);
+    /* The chained form at decode heights (a verify step's routed rows, ten a token, included). */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && rows <= kChainRows;
+#define R4D_R2(V, CH)                                                                              \
+    hipLaunchKernelGGL((relu2_clamped_kernel<V, CH>), dim3(grid_for(total)), dim3(kThreads), 0,  \
+                       (hipStream_t)stream, (const uint16_t*)x->data, (uint16_t*)y->data,        \
+                       (long)rows, (long)n, (long)xld, (long)yld, lf, inv, round)
+    if (v8) { if (ch) R4D_R2(8, r4dchain); else R4D_R2(8, R4dUnchained); }
+    else    { if (ch) R4D_R2(1, r4dchain); else R4D_R2(1, R4dUnchained); }
+#undef R4D_R2
     return done();
 }
 
@@ -649,10 +662,17 @@ extern "C" int r4d_rad_wres_write_read_rmsnorm(const RadArgs* a, RadStream strea
     const int C = rows >= 64 && chunks > 64 ? 2 : 1;
     unsigned B = 64;
     while ((long long)B * C < chunks) B *= 2;
-#define R4D_WRN(V, P, CC)                                                                          \
-    hipLaunchKernelGGL((wres_wrn_kernel<V, P, CC>), dim3((unsigned)rows), dim3(B), 0,            \
+    /* The chained form at decode heights, where a row is one workgroup at one chunk a thread. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && rows <= kChainRows && C == 1;
+#define R4D_WRN(V, P, CC, CH)                                                                      \
+    hipLaunchKernelGGL((wres_wrn_kernel<V, P, CC, CH>), dim3((unsigned)rows), dim3(B), 0,        \
                        (hipStream_t)stream, A)
-#define R4D_WRN_C(V, P) do { if (C == 2) R4D_WRN(V, P, 2); else R4D_WRN(V, P, 1); } while (0)
+#define R4D_WRN_C(V, P)                                                                            \
+    do {                                                                                           \
+        if (C == 2) R4D_WRN(V, P, 2, R4dUnchained);                                                \
+        else if (ch) R4D_WRN(V, P, 1, r4dchain);                                                   \
+        else R4D_WRN(V, P, 1, R4dUnchained);                                                       \
+    } while (0)
     if (v8) { if (ports == 2) R4D_WRN_C(8, 2); else R4D_WRN_C(8, 1); }
     else    { if (ports == 2) R4D_WRN_C(1, 2); else R4D_WRN_C(1, 1); }
 #undef R4D_WRN_C

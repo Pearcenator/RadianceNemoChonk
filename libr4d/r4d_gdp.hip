@@ -32,6 +32,7 @@
 // and doubles the workgroups a decode or one-sequence prefill can spread over.
 #include <hip/hip_runtime.h>
 #include "r4d.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_gdn_args.h"
 #include "r4d_gdn_wmma.h"
@@ -164,7 +165,7 @@ __device__ __forceinline__ void store_row(float* sp, const float (&S)[32], int p
 // workgroup's 32-row slice is group `sl`), publishes the result to column 0, and runs its rows
 // from there, writing each row's record instead of a state and, last, the group's count. A
 // prefill under anchor commits column 0 as per_candidate does and clears the count.
-__global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
+__device__ __forceinline__ void r4d_gdp_update_body(GdpArgs g) {
   __shared__ float kn[GMAXN + 1][GKD];          // the n keys, then the query (scaled)
   __shared__ float rh[RAD_GDP_ANCHOR_HDR];      // a replayed record's alpha and betas
   const int sl = blockIdx.x, h = blockIdx.y, s = blockIdx.z, tid = threadIdx.x;
@@ -318,6 +319,15 @@ __global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
   }
   // ---- the group's record count: the rows just recorded, or none after a prefill
   if (g.anchor && blk && tid == 0) blk[sl] = g.verify ? (float)min(e0 - b0, g.tmax) : 0.f;
+}
+
+// CH `r4dchain`: the chained form (r4d_chain.h), which a decode or verify step takes. The body
+// keeps its early returns; the wrapper brackets it so every block reaches the done.
+template <class CH>
+__global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
+  if (CH::on) r4d_chain_wait();
+  r4d_gdp_update_body(g);
+  if (CH::on) r4d_chain_done();
 }
 
 // =============================================================================== gdp_chunk
@@ -1630,8 +1640,11 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
     } else {
       hipLaunchKernelGGL(r4d_gdp_chunk_kernel, grid, dim3(256), 0, (hipStream_t)s, g);
     }
-  } else
-    hipLaunchKernelGGL(r4d_gdp_update_kernel, grid, dim3(UTHR), 0, (hipStream_t)s, g);
+  } else if (r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(T)) {
+    hipLaunchKernelGGL(r4d_gdp_update_kernel<r4dchain>, grid, dim3(UTHR), 0, (hipStream_t)s, g);
+  } else {
+    hipLaunchKernelGGL(r4d_gdp_update_kernel<R4dUnchained>, grid, dim3(UTHR), 0, (hipStream_t)s, g);
+  }
   return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 

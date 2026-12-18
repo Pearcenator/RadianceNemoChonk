@@ -809,6 +809,13 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         out->draft_depth_fixed = 0;
     }
     out->shape_probe_ok = 1;
+    /* Chained launches (RadArchProbe::chain_pays), measured on two R9700 at TP2 with the vision
+     * tower in host memory: the decode step went from 13.91 to 13.52 ms with the rows that
+     * already chained, and to 12.72 ms once the decode pass's own rows chained too (relu2_clamped,
+     * the wide-residual junction, the GDP update and gated norm, the sparse attention and its
+     * quantiser: libr4d's rad_kernel_chain); 3 MTP rows went from 96.8 / 89.3 / 153.7 / 126.0 to
+     * 103.1 / 95.2 / 163.6 / 134.0 tok/s on the four reference prompts, greedy output unchanged. */
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     if (PixtralNative::present(meta)) {
         if (rad_meta_geti(meta, "vision_encoder.spatial_merge_size", 0) != 2)
             return RAD_E_UNSUPPORTED;

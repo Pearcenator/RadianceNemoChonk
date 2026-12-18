@@ -172,7 +172,7 @@ Data make(const Case& c) {
 struct Bufs { const void *qkv, *ab, *alog, *dtb, *idx, *cu, *acc, *init; void *state, *o; };
 
 int launch_gdp(const Case& c, const Data& d, const Bufs& b, Fn fn, RadStream stream = nullptr,
-               void* scratch = nullptr, int64_t scratch_bytes = 0) {
+               void* scratch = nullptr, int64_t scratch_bytes = 0, bool chain = false) {
     const int H = c.H, V = c.V, n = c.n, T = d.T;
     const uint16_t* base = (const uint16_t*)b.qkv;
     const uint16_t* abb = (const uint16_t*)b.ab;
@@ -197,6 +197,7 @@ int launch_gdp(const Case& c, const Data& d, const Bufs& b, Fn fn, RadStream str
     if (!c.chunk) P.s("mode", "verify");
     P.s("dtype", "bf16");
     if (c.form) P.s("state_form", c.form);
+    if (chain) P.i("chain", 1);
     RadArgs a{};
     a.t = t.data(); a.n_t = (int)t.size(); a.p = P.p.data(); a.n_p = (int)P.p.size();
     a.scratch = scratch; a.scratch_bytes = scratch_bytes;
@@ -286,8 +287,10 @@ void check_case(const Case& c, const KernelPlugin& r4d, const KernelPlugin& ref,
              d.acc.data(), d.init.data(), rs.data(), ro.data() };
     const int rrc = prefill_mode ? launch_gdp_prefill(c, d, hb, rk->launch) : launch_gdp(c, d, hb, rk->launch);
     /* gdp_chunk twice: the fused kernel (no scratch) and the split prep + scan (the row's
-     * scratch); gdp_update once. */
-    const int forms = c.chunk ? 2 : 1;
+     * scratch); gdp_update twice in verify mode: plain, then with `chain` 1 as the engine resolves
+     * a chainable row (the chained kernel; without the engine's record its wait and done return
+     * at once, so this checks its arithmetic). */
+    const int forms = c.chunk || !prefill_mode ? 2 : 1;
     for (int f = 0; f < forms; ++f) {
         DevData dd(d);
         Scratch scr(c.chunk && f == 1 ? chunk_scratch_bytes(c, d, dk) : 0);
@@ -296,10 +299,13 @@ void check_case(const Case& c, const KernelPlugin& r4d, const KernelPlugin& ref,
             ++g_fail;
             continue;
         }
+        const bool chain = !c.chunk && f == 1;
         const int drc = prefill_mode ? launch_gdp_prefill(c, d, dd.bufs(), dk->launch)
-                                     : launch_gdp(c, d, dd.bufs(), dk->launch, nullptr, scr.p, scr.bytes);
+                                     : launch_gdp(c, d, dd.bufs(), dk->launch, nullptr, scr.p, scr.bytes,
+                                                  chain);
         hipcheck(hipDeviceSynchronize(), "sync");
-        const std::string name = std::string(c.name) + (!c.chunk ? "" : f ? " [split]" : " [fused]");
+        const std::string name = std::string(c.name) +
+                                 (!c.chunk ? (chain ? " [chained]" : "") : f ? " [split]" : " [fused]");
         if (rrc != RAD_OK || drc != RAD_OK) {
             std::printf("  %-70s ref rc %d, card rc %d  FAIL\n", name.c_str(), rrc, drc);
             ++g_fail;
@@ -422,7 +428,10 @@ void check_anchor_chain(const KernelPlugin& r4d, const KernelPlugin& ref, const 
         Device<float> dal(d.alog), ddt(d.dtb);
         Device<int32_t> di(d.idx), dcu(d.cu), dacc(d.acc), dini(d.init);
         Bufs db{ dq.p, dab.p, dal.p, ddt.p, di.p, dcu.p, dacc.p, dini.p, dst.p, dout.p };
-        const int drc = launch_gdp(c, d, db, dk->launch);
+        /* Odd steps with `chain` 1, as the engine resolves the row at decode heights: the chained
+         * kernel (its wait and done return at once outside the engine) on the cache the plain
+         * one left, and the plain one after it. */
+        const int drc = launch_gdp(c, d, db, dk->launch, nullptr, nullptr, 0, k % 2 == 1);
         hipcheck(hipDeviceSynchronize(), "sync");
         if (rrc != RAD_OK || drc != RAD_OK) {
             std::printf("  %-70s step %zu: ref rc %d, card rc %d  FAIL\n", name, k, rrc, drc);

@@ -22724,9 +22724,10 @@ inline void fill(std::vector<uint16_t>& v, int64_t rows, int64_t n, int64_t ld, 
 }  /* namespace nc_elem */
 
 static void relu2_clamped_check(const Plugin& pl, int64_t M, int64_t n, int round, double limit,
-                                int64_t pad, int iters = 0) {
-    const std::string nm = fmt("relu2_clamped_bf16 M=%lld n=%lld round=%d limit=%g pad=%lld",
-                               (long long)M, (long long)n, round, limit, (long long)pad);
+                                int64_t pad, int iters = 0, bool chain = false) {
+    const std::string nm = fmt("relu2_clamped_bf16 M=%lld n=%lld round=%d limit=%g pad=%lld%s",
+                               (long long)M, (long long)n, round, limit, (long long)pad,
+                               chain ? " chained" : "");
     const RadKernelInfo* r = find(pl, "relu2_clamped_bf16");
     const RadKernelInfo* oracle = find_libref_row("relu2_clamped");
     if (!r || !oracle) { ok(nm.c_str(), false, "row or libref absent"); return; }
@@ -22740,6 +22741,9 @@ static void relu2_clamped_check(const Plugin& pl, int64_t M, int64_t n, int roun
     RadArgs ha{};
     ha.t = ht.data(); ha.n_t = 2; ha.p = ps.data(); ha.n_p = (int)ps.size(); ha.world_size = 1;
     if (oracle->launch(&ha, nullptr) != RAD_OK) { ok(nm.c_str(), false, "oracle refused"); return; }
+    /* `chain` 1 as the engine resolves a chainable row: the chained kernel, whose wait and done
+     * return at once without the engine's record, so this checks its arithmetic. */
+    if (chain) ps.push_back(PI("chain", 1));
     void* dx = dput(x);
     void* dy = dput(std::vector<uint16_t>((size_t)(M * yld), 0x1234));
     std::vector<RadTensor> dt = { T(dx, RAD_BF16, { M, n }), T(dy, RAD_BF16, { M, n }) };
@@ -22901,9 +22905,10 @@ static void wres_write_check(const Plugin& pl, int64_t M, int64_t n, int64_t ns,
  *   ple_conv_w4_bf16  a prefill (cold and warm windows, a residual or none) and a verify (windows
  *                     of 1..4 rows, every num_accepted) over [slots, n, 6] windows; y and window */
 static void gdp_o_norm_check(const Plugin& pl, int64_t M, int64_t H, int64_t V, int64_t zpad,
-                             int iters = 0) {
-    const std::string nm = fmt("gdp_o_norm_bf16 M=%lld heads=%lld head_v=%lld zpad=%lld",
-                               (long long)M, (long long)H, (long long)V, (long long)zpad);
+                             int iters = 0, bool chain = false) {
+    const std::string nm = fmt("gdp_o_norm_bf16 M=%lld heads=%lld head_v=%lld zpad=%lld%s",
+                               (long long)M, (long long)H, (long long)V, (long long)zpad,
+                               chain ? " chained" : "");
     const RadKernelInfo* r = find(pl, "gdp_o_norm_bf16");
     const RadKernelInfo* oracle = find_libref_row("gdp_o_norm");
     if (!r || !oracle) { ok(nm.c_str(), false, "row or libref absent"); return; }
@@ -22922,6 +22927,7 @@ static void gdp_o_norm_check(const Plugin& pl, int64_t M, int64_t H, int64_t V, 
     RadArgs ha{};
     ha.t = ht.data(); ha.n_t = 4; ha.p = ps.data(); ha.n_p = (int)ps.size(); ha.world_size = 1;
     if (oracle->launch(&ha, nullptr) != RAD_OK) { ok(nm.c_str(), false, "oracle refused"); return; }
+    if (chain) ps.push_back(PI("chain", 1));   /* the chained kernel (relu2_clamped_check) */
     void* dz = dput(z);
     void* d_o = dput(o);
     void* dg = dput(g);
@@ -23245,10 +23251,11 @@ static void nemochonk_moe_chain(const Plugin& pl, int64_t Tk, bool check, int it
  * against the chain it replaced on the card -- wres_write_bf16, then per port wres_read_bf16 and
  * rmsnorm_bf16 (the libgeneric row the norm resolved to) -- over the same operands. */
 static void wres_wrn_check(const Plugin& pl, int64_t M, int64_t n, int64_t ns, bool write, bool u2,
-                           int ports, int64_t pad, int iters = 0) {
+                           int ports, int64_t pad, int iters = 0, bool chain = false) {
     const std::string nm = fmt("wres_write_read_rmsnorm_bf16 M=%lld n=%lld streams=%lld write=%d "
-                               "u2=%d ports=%d pad=%lld", (long long)M, (long long)n,
-                               (long long)ns, (int)write, (int)u2, ports, (long long)pad);
+                               "u2=%d ports=%d pad=%lld%s", (long long)M, (long long)n,
+                               (long long)ns, (int)write, (int)u2, ports, (long long)pad,
+                               chain ? " chained" : "");
     const RadKernelInfo* r = find(pl, "wres_write_read_rmsnorm_bf16");
     const RadKernelInfo* oracle = find_libref_row("wres_write_read_rmsnorm");
     if (!r || !oracle) { ok(nm.c_str(), false, "row or libref absent"); return; }
@@ -23303,6 +23310,7 @@ static void wres_wrn_check(const Plugin& pl, int64_t M, int64_t n, int64_t ns, b
     ha.t = ht.data(); ha.n_t = ports == 2 ? 11 : 8; ha.p = ps.data(); ha.n_p = (int)ps.size();
     ha.world_size = 1;
     if (oracle->launch(&ha, nullptr) != RAD_OK) { ok(nm.c_str(), false, "oracle refused"); return; }
+    if (chain) ps.push_back(PI("chain", 1));   /* the chained kernel (relu2_clamped_check) */
     void *du = dput(u), *dv = dput(v), *dwl = dput(wl), *drl = dput(rl), *ds = dput(s),
          *dr0 = dput(r0), *dg0 = dput(g0), *dr1 = dput(r1), *dg1 = dput(g1),
          *dy0 = dput(std::vector<uint16_t>((size_t)(M * yld), 0x1234)),
@@ -37416,6 +37424,23 @@ static void dsa_quant_pow2_case(const Plugin& pl) {
         ok(fmt("dsa_quant_pow2_e4m3 n=%lld", (long long)n).c_str(),
            orc == RAD_OK && drc == RAD_OK && sy == 0 && gq == hq && gs == hs,
            fmt("orc=%d drc=%d sy=%d", orc, drc, sy));
+        /* `chain` 1, as the engine resolves the row at decode heights: the chained kernel (its
+         * wait and done return at once outside the engine) into fresh buffers, byte for byte. */
+        {
+            std::vector<uint8_t> poison_q((size_t)(R * n), 0x5a), poison_s((size_t)R * 4, 0x5a);
+            void* cq = dput(poison_q); void* cs = dput(poison_s);
+            std::vector<RadParam> pc = ps;
+            pc.push_back(PI("chain", 1));
+            std::vector<RadTensor> ct = { T(dx, RAD_BF16, { R, n }), T(cq, RAD_F8E4M3, { R, n }),
+                                          T(cs, RAD_F32, { R, 1 }) };
+            RadArgs ca{ ct.data(), 3, pc.data(), (int)pc.size(), nullptr, 0, nullptr };
+            const int crc = cq && cs ? r->launch(&ca, nullptr) : RAD_E_DEVICE;
+            const int cy = st_stream_sync(nullptr);
+            ok(fmt("dsa_quant_pow2_e4m3 n=%lld chained", (long long)n).c_str(),
+               crc == RAD_OK && cy == 0 && dget<uint8_t>(cq, hq.size()) == gq &&
+                   dget<uint8_t>(cs, hs.size()) == gs,
+               fmt("rc=%d sy=%d", crc, cy));
+        }
         dfree_all();
     }
 }
@@ -37520,6 +37545,22 @@ static void mqa_attn_sparse_h256_case(const Plugin& pl, const char* row_name, bo
         }
         ok(fmt("%s M=%lld heads=%lld max_err=%.4g", row_name, (long long)M, (long long)H, max_err).c_str(),
            match, fmt("orc=%d drc=%d sy=%d", orc, drc, sy));
+        /* `chain` 1, as the engine resolves the row at decode heights: the chained attention and
+         * merge (their wait and done return at once outside the engine) into a fresh output,
+         * byte for byte with the plain launch. */
+        if (!fp8) {
+            void* c_o = dput(std::vector<uint16_t>(ho.size(), 0x7fc1));
+            std::vector<RadParam> pc = ps;
+            pc.push_back(PI("chain", 1));
+            std::vector<RadTensor> ct = dt;
+            ct[4] = T(c_o, RAD_BF16, { M, H * D });
+            RadArgs ca{ ct.data(), 5, pc.data(), (int)pc.size(), dsc, sb, nullptr };
+            const int crc = c_o ? r->launch(&ca, nullptr) : RAD_E_DEVICE;
+            const int cy = st_stream_sync(nullptr);
+            ok(fmt("%s M=%lld heads=%lld chained", row_name, (long long)M, (long long)H).c_str(),
+               crc == RAD_OK && cy == 0 && dget<uint16_t>(c_o, ho.size()) == got,
+               fmt("rc=%d sy=%d", crc, cy));
+        }
         dfree_all();
     }
 }
@@ -41219,6 +41260,10 @@ static void device_phase(const Plugin& pl) {
         }
         relu2_clamped_check(pl, 3, 33, 0, 0.5, 1);
         relu2_clamped_check(pl, 70000, 8, 1, 16.0, 0);             /* past 65535 rows */
+        /* The chained form a decode or verify step takes (and a ragged one). */
+        relu2_clamped_check(pl, 1, 3072, 1, 16.0, 0, 0, true);     /* TP2's shared expert */
+        relu2_clamped_check(pl, 40, 4096, 1, 16.0, 8, 0, true);    /* a verify's routed slots */
+        relu2_clamped_check(pl, 7, 645, 1, 16.0, 3, 0, true);
         /* The routed chain over this row, the MXFP4 GEMMs and the MXFP8 quantiser, against libref's
          * chain. */
         nemochonk_moe_chain(pl, 1, true, 0);
@@ -41231,6 +41276,10 @@ static void device_phase(const Plugin& pl) {
         gdp_o_norm_check(pl, 5, 3, 32, 8);
         gdp_o_norm_check(pl, 7, 2, 128, 0);
         gdp_o_norm_check(pl, 9, 3, 48, 3);        /* the one-wave form, an odd pitch */
+        /* The chained form a decode or verify step takes. */
+        gdp_o_norm_check(pl, 1, 12, 64, 8448, 0, true);
+        gdp_o_norm_check(pl, 4, 12, 64, 8448, 0, true);
+        gdp_o_norm_check(pl, 9, 3, 48, 3, 0, true);   /* the wave form stays plain */
     }
     if (sel("ple_conv_w4_bf16")) {
         for (bool rsd : { false, true }) {
@@ -41252,6 +41301,10 @@ static void device_phase(const Plugin& pl) {
             /* Two chunks a thread (64 rows and more): the widest row, and a ragged one. */
             wres_wrn_check(pl, 70, 8192, 3, true, true, ports, 0);
             wres_wrn_check(pl, 100, 645, 3, true, false, ports, 5);
+            /* The chained form a decode or verify step takes, and a ragged one. */
+            wres_wrn_check(pl, 1, 3072, 3, true, false, ports, 0, 0, true);
+            wres_wrn_check(pl, 4, 3072, 3, true, true, ports, 0, 0, true);
+            wres_wrn_check(pl, 5, 645, 3, true, true, ports, 3, 0, true);
         }
     }
     if (sel("wres_read_bf16")) {

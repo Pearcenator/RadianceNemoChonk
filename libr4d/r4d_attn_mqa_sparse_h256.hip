@@ -34,6 +34,7 @@
  */
 #include "r4d_common.h"
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_plugin.h"
 #include "r4d_emit.h"
 
@@ -111,7 +112,7 @@ __device__ __forceinline__ const uint8_t* key_row(const Meta& M, int r, int k, i
 }
 
 template <bool FP8>
-__global__ __launch_bounds__(kThreads) void mqa_sparse_h256_kernel(Meta M) {
+__device__ __forceinline__ void mqa_sparse_h256_body(Meta M) {
     __shared__ __align__(16) unsigned char s_k[16 * kKS];
     __shared__ __align__(16) unsigned char s_vt[kD * kVS];
     __shared__ float4 s_x[kWaves * 2 * 32];
@@ -307,7 +308,7 @@ __global__ __launch_bounds__(kThreads) void mqa_sparse_h256_kernel(Meta M) {
 }
 
 /* The split partials of a (row, head) merged in chunk order: one thread a dim. */
-__global__ __launch_bounds__(kD) void mqa_sparse_h256_merge(Meta M) {
+__device__ __forceinline__ void mqa_sparse_h256_merge_body(Meta M) {
     const int r = (int)blockIdx.x, head = (int)blockIdx.y, d = (int)threadIdx.x;
     const float* pp = M.part + ((long)r * M.heads + head) * M.splits * kPart;
     float mx = -__builtin_inff();
@@ -324,6 +325,22 @@ __global__ __launch_bounds__(kD) void mqa_sparse_h256_merge(Meta M) {
     }
     const float inv = den > 0.0f ? 1.0f / den : 0.0f;
     M.out[(long)r * M.o_r + (long)head * M.o_h + d] = f32_to_bf16(acc * inv);
+}
+
+/* CH `r4dchain`: the chained forms (r4d_chain.h), which a decode or verify step takes. The
+ * attention body keeps its early returns; each wrapper brackets its body so every block reaches
+ * the done. */
+template <bool FP8, class CH>
+__global__ __launch_bounds__(kThreads) void mqa_sparse_h256_kernel(Meta M) {
+    if (CH::on) r4d_chain_wait();
+    mqa_sparse_h256_body<FP8>(M);
+    if (CH::on) r4d_chain_done();
+}
+template <class CH>
+__global__ __launch_bounds__(kD) void mqa_sparse_h256_merge(Meta M) {
+    if (CH::on) r4d_chain_wait();
+    mqa_sparse_h256_merge_body(M);
+    if (CH::on) r4d_chain_done();
 }
 
 /* [M, heads, D] or packed [M, heads * D] bf16, unit innermost stride (libref parse_head_mat) */
@@ -443,8 +460,13 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
         }
     }
     const dim3 grid((unsigned)M, (unsigned)m.splits, (unsigned)((heads + 15) / 16));
-    const int rc = fp8 ? R4D_EMIT(s, mqa_sparse_h256_kernel<true>, grid, dim3(kThreads), 0, m)
-                       : R4D_EMIT(s, mqa_sparse_h256_kernel<false>, grid, dim3(kThreads), 0, m);
+    /* The chained forms at decode and verify heights. */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    const int rc = ch ? (fp8 ? R4D_EMIT(s, (mqa_sparse_h256_kernel<true, r4dchain>), grid, dim3(kThreads), 0, m)
+                             : R4D_EMIT(s, (mqa_sparse_h256_kernel<false, r4dchain>), grid, dim3(kThreads), 0, m))
+                      : (fp8 ? R4D_EMIT(s, (mqa_sparse_h256_kernel<true, R4dUnchained>), grid, dim3(kThreads), 0, m)
+                             : R4D_EMIT(s, (mqa_sparse_h256_kernel<false, R4dUnchained>), grid, dim3(kThreads), 0, m));
     if (rc != RAD_OK || !m.part) return rc;
-    return R4D_EMIT(s, mqa_sparse_h256_merge, dim3((unsigned)M, (unsigned)heads), dim3(kD), 0, m);
+    return ch ? R4D_EMIT(s, mqa_sparse_h256_merge<r4dchain>, dim3((unsigned)M, (unsigned)heads), dim3(kD), 0, m)
+              : R4D_EMIT(s, mqa_sparse_h256_merge<R4dUnchained>, dim3((unsigned)M, (unsigned)heads), dim3(kD), 0, m);
 }
