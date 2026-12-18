@@ -401,6 +401,17 @@ struct Model {
      * a bf16 trunk sets Geom::w_bf16 instead. */
     bool    trunk_i8 = false;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
+    bool    gdp_o_i8 = false;
+    int64_t gdp_o_g8 = RAD_SCALE_GROUP;
+    MoeQ::Src probed_moe0{};
+    int       probed_moe0_at = -1;
+    MoeQ::Src probed_mtp_moe{};
+    bool      have_probed_mtp_moe = false;
+    NemoChonkMoe::Config mtp_moe_cfg{};
+    NemoChonkMoe::Wire   mtp_moe_wire{};
+    bool                 own_mtp_moe_wire = false;
+    const char*          calib_out_dir = nullptr;
+    int64_t              calib_layer_lo = 0, calib_layer_hi = 0, calib_tokens = 0;
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
     ActQ    act{}, route{};
     rad_weight token = 0, head = 0;
@@ -430,6 +441,7 @@ static thread_local std::unique_ptr<Model> probe_model;
  * recipe). Anything else is refused: the release's MXFP8 pairs are not served (radiance_map.md
  * §3.3), and block fp8 has no recipe here. */
 static int probe_trunk(RadBuilder* b, Model& m) {
+    bool found_dense = false;
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
         const int j = lay.bl.ffn_at;
@@ -449,10 +461,49 @@ static int probe_trunk(RadBuilder* b, Model& m) {
                     m.nm.ckpt("layers.%d.ffn.ffn.w2.weight", j));
             return RAD_E_UNSUPPORTED;
         }
-        return RAD_OK;
+        found_dense = true;
+        break;
     }
-    /* No dense FFN: the trunk's form is the mixers' business. */
-    m.g.w_bf16 = true;
+    if (!found_dense) m.g.w_bf16 = true;
+    m.gdp_o_i8 = m.trunk_i8;
+    m.gdp_o_g8 = m.trunk_g8;
+    for (Layer& lay : m.layers) {
+        if (lay.bl.mixer != 'M') continue;
+        const int i = lay.bl.mix;
+        RAD_ARCH_TRY(lay.gdp.out.probe(
+            b, m.nm, m.g, m.nm.f("blk.%d.gdp_out", i),
+            { m.nm.ckpt("layers.%d.attention.wo.weight", i) }));
+        m.gdp_o_i8 = lay.gdp.out.probed_i8;
+        m.gdp_o_g8 = lay.gdp.out.probed_g8;
+        break;
+    }
+    for (Layer& lay : m.layers) {
+        if (lay.bl.ffn != 'E') continue;
+        const int j = lay.bl.ffn_at;
+        const char* pre = m.nm.ckpt("layers.%d", j);
+        RAD_ARCH_TRY(lay.moe.fc2.probe(
+            b, m.nm, m.g, m.nm.f("blk.%d.ffn_latent_out", j),
+            { m.nm.ckpt("%s.routed_expert_up_proj.weight", pre) }));
+        RAD_ARCH_TRY(lay.moe.shared.down.probe(
+            b, m.nm, m.g, m.nm.f("blk.%d.ffn_down_shexp", j),
+            { m.nm.ckpt("%s.shared_experts.w2.weight", pre) }));
+        m.moe_cfg.ln_probed = true;
+        m.moe_cfg.ln_i8 = lay.moe.fc2.probed_i8;
+        m.moe_cfg.ln_g8 = lay.moe.fc2.probed_g8;
+        m.moe_cfg.sff_probed = true;
+        m.moe_cfg.sff_i8 = lay.moe.shared.down.probed_i8;
+        m.moe_cfg.sff_g8 = lay.moe.shared.down.probed_g8;
+        NemoChonkMoe::Config pc = m.moe_cfg;
+        if (m.calib_out_dir && j >= m.calib_layer_lo && j < m.calib_layer_hi) {
+            pc.calib = true;
+            pc.calib_dir = m.calib_out_dir;
+            pc.calib_tokens = m.calib_tokens;
+        }
+        RAD_ARCH_TRY(NemoChonkMoe::probe(b, m.nm, m.g, j, m.moe_shape, pc, pre, &m.probed_moe0));
+        m.probed_moe0_at = j;
+        m.moe_cfg.expert_a8 = m.probed_moe0.cfg.expert_iqr || m.probed_moe0.cfg.expert_i8;
+        break;
+    }
     return RAD_OK;
 }
 
@@ -510,7 +561,7 @@ static int buffers(RadBuilder* b, Model& m) {
     if (s.n_gdp) {
         m.gdp_wire.h = m.act;
         m.gdp_wire.out = m.y;
-        RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, m.trunk_i8, m.trunk_g8));
+        RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, m.gdp_o_i8, m.gdp_o_g8));
     }
     if (need_sdsa) {
         m.sdsa_wire.in = m.act;
@@ -527,6 +578,13 @@ static int buffers(RadBuilder* b, Model& m) {
         m.moe_wire.in = m.act;
         m.moe_wire.out = m.y;
         RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, nm, g, m.moe_shape, m.moe_cfg, &m.moe_wire));
+    }
+    if (m.own_mtp_moe_wire) {
+        m.mtp_moe_wire.shortcut = s.mtp_shortcut_moe ? m.route : m.act;
+        m.mtp_moe_wire.in = m.act;
+        m.mtp_moe_wire.out = m.y;
+        RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, m.mtp.nm, g, m.moe_shape, m.mtp_moe_cfg,
+                                                &m.mtp_moe_wire));
     }
     return RAD_OK;
 }
@@ -625,13 +683,11 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                                     m.mtp_sdsa_cfg));
     RAD_ARCH_TRY(m.mtp.declare_join(b));
     /* The head sums routed + shared itself (one stream, no wide write to do it). */
-    NemoChonkMoe::Config mc = m.moe_cfg;
-    mc.combine = true;
-    mc.reduce_shared = true;
-    NemoChonkMoe::Wire mw = m.moe_wire;
+    NemoChonkMoe::Wire mw = m.own_mtp_moe_wire ? m.mtp_moe_wire : m.moe_wire;
     if (!w.shortcut_moe) mw.shortcut = m.act;
-    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, mw,
-                                   Ml5Mtp::kPre));
+    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, m.mtp_moe_cfg, mw,
+                                   Ml5Mtp::kPre,
+                                   m.have_probed_mtp_moe ? &m.probed_mtp_moe : nullptr));
     RAD_ARCH_TRY(m.mtp.declare_head(b));
     m.have_mtp = true;
     return RAD_OK;
@@ -662,7 +718,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 (long long)s.moe.experts, world);
         return RAD_E_UNSUPPORTED;
     }
-    m.want_mtp = rad_ctx_draft_head(ctx) != 0;
+    const char* cdir = (ctx->calib_dir && *ctx->calib_dir) ? ctx->calib_dir : calib_dir();
+    if (ctx->shape_probe && cdir) return RAD_E_UNSUPPORTED;
+    m.calib_out_dir = cdir;
+    m.calib_tokens = ctx->calib_tokens > 0 ? ctx->calib_tokens : 0;
+    m.calib_layer_lo = ctx->calib_layer_hi > 0 ? ctx->calib_layer_lo : 0;
+    m.calib_layer_hi = ctx->calib_layer_hi > 0 ? ctx->calib_layer_hi : s.n_sub;
+    const bool want_mtp_calib = cdir && ctx->max_spec == 0 && ctx->calib_tokens > 0 &&
+                                s.n_mtp > 0 && s.n_sub >= m.calib_layer_lo &&
+                                s.n_sub < m.calib_layer_hi;
+    m.mtp_calib = want_mtp_calib;
+    m.want_mtp = rad_ctx_draft_head(ctx) != 0 || want_mtp_calib;
     if (m.want_mtp) {
         if (s.n_mtp == 0) {
             fprintf(stderr, "radiance: mistrallarge5: --num-speculative-tokens %d and the checkpoint "
@@ -672,7 +738,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(check_mtp(meta, s));
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
-    if (m.want_mtp) RAD_ARCH_TRY(read_draft_vocab(meta, g, ctx->rank, world, &m.draft_vocab));
+    if (m.want_mtp && !m.mtp_calib)
+        RAD_ARCH_TRY(read_draft_vocab(meta, g, ctx->rank, world, &m.draft_vocab));
     /* geom_from checked the SDSA core's heads (n_head / world, the one KV head replicated). */
     /* --kv-cache-dtype: the SDSA core cache is bf16 or the FP8 row; nothing else has an attention
      * row here, so another is refused rather than served as bf16. */
@@ -725,6 +792,41 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "has no MTP head (mtp_linear, mtp_layers.0.*: converted with --max-spec "
                             "0, or before the head was declared); serve with 0\n", ctx->max_spec);
             return RAD_E_UNSUPPORTED;
+        }
+        const int ml = (int)s.n_sub;
+        m.mtp_moe_cfg = m.moe_cfg;
+        m.mtp_moe_cfg.combine = true;
+        m.mtp_moe_cfg.reduce_shared = true;
+        RAD_ARCH_TRY(m.mtp_moe.fc2.probe(
+            b, m.mtp.nm, m.g, m.mtp.nm.f("blk.%d.ffn_latent_out", ml),
+            { m.mtp.nm.ckpt("%s.routed_expert_up_proj.weight", Ml5Mtp::kPre) }));
+        RAD_ARCH_TRY(m.mtp_moe.shared.down.probe(
+            b, m.mtp.nm, m.g, m.mtp.nm.f("blk.%d.ffn_down_shexp", ml),
+            { m.mtp.nm.ckpt("%s.shared_experts.w2.weight", Ml5Mtp::kPre) }));
+        m.mtp_moe_cfg.ln_probed = true;
+        m.mtp_moe_cfg.ln_i8 = m.mtp_moe.fc2.probed_i8;
+        m.mtp_moe_cfg.ln_g8 = m.mtp_moe.fc2.probed_g8;
+        m.mtp_moe_cfg.sff_probed = true;
+        m.mtp_moe_cfg.sff_i8 = m.mtp_moe.shared.down.probed_i8;
+        m.mtp_moe_cfg.sff_g8 = m.mtp_moe.shared.down.probed_g8;
+        if (m.calib_out_dir && ml >= m.calib_layer_lo && ml < m.calib_layer_hi) {
+            m.mtp_moe_cfg.calib = true;
+            m.mtp_moe_cfg.calib_dir = m.calib_out_dir;
+            m.mtp_moe_cfg.calib_tokens = m.calib_tokens;
+        }
+        RAD_ARCH_TRY(NemoChonkMoe::probe(b, m.mtp.nm, m.g, ml, m.moe_shape, m.mtp_moe_cfg,
+                                         Ml5Mtp::kPre, &m.probed_mtp_moe));
+        m.have_probed_mtp_moe = true;
+        m.mtp_moe_cfg.expert_a8 =
+            m.probed_mtp_moe.cfg.expert_iqr || m.probed_mtp_moe.cfg.expert_i8;
+        if (s.n_moe == 0) {
+            m.moe_cfg = m.mtp_moe_cfg;
+        } else if (m.mtp_moe_cfg.expert_a8 != m.moe_cfg.expert_a8 ||
+                   m.mtp_moe_cfg.sff_i8 != m.moe_cfg.sff_i8 ||
+                   (m.mtp_moe_cfg.sff_i8 && m.mtp_moe_cfg.sff_g8 != m.moe_cfg.sff_g8) ||
+                   m.mtp_moe_cfg.ln_i8 != m.moe_cfg.ln_i8 ||
+                   (m.mtp_moe_cfg.ln_i8 && m.mtp_moe_cfg.ln_g8 != m.moe_cfg.ln_g8)) {
+            m.own_mtp_moe_wire = true;
         }
     }
     /* The int8 trunk's activations are quantised per the trunk's scale group (declare_trunk). */
@@ -821,8 +923,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             /* The routed update arrives summed (its latent all-reduce); the shared one is the
              * rank's partial until the junction. */
-            RAD_ARCH_TRY(lay.moe.declare(b, nm, g, j, m.moe_shape, m.moe_cfg, m.moe_wire,
-                                         nm.ckpt("layers.%d", j)));
+            NemoChonkMoe::Config lc = m.moe_cfg;
+            if (m.calib_out_dir && j >= m.calib_layer_lo && j < m.calib_layer_hi) {
+                lc.calib = true;
+                lc.calib_dir = m.calib_out_dir;
+                lc.calib_tokens = m.calib_tokens;
+            }
+            RAD_ARCH_TRY(lay.moe.declare(
+                b, nm, g, j, m.moe_shape, lc, m.moe_wire, nm.ckpt("layers.%d", j),
+                j == m.probed_moe0_at ? &m.probed_moe0 : nullptr));
             u2 = m.moe_wire.sout;
         }
         RAD_ARCH_TRY(lay.ffn_write.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
