@@ -9,7 +9,7 @@
  *   dsa_token_select  (dsa_token_select_i32)      top 2048 at window 0, slot-identical
  *
  * Both plugins are dlopen'd and each row is found by name, so the device answer is the one the
- * engine would reach. `--perf` also times the rows at decode (M = 1, 4) and prefill (M = 512,
+ * engine would reach (16 heads, and the TP2 / TP4 cuts' 8 and 4). `--perf` also times the rows at decode (M = 1, 4) and prefill (M = 512,
  * 2048) shapes. Pass libr4d.so and libref.so; exits 77 when no gfx12 card is visible. */
 #include "rad_abi.h"
 #include "rad_internal.h"
@@ -620,6 +620,14 @@ int main(int argc, char** argv) {
         { "prefill 512 rows at 2048 slots", 512, 16, 20000, true, {}, 1.0f, 64 },
         { "prefill 2048 rows at 2048 slots", 2048, 16, 40000, false, {}, 1.0f, 32 },
         { "prefill 2048 rows at 2048 slots", 2048, 16, 40000, true, {}, 1.0f, 32 },
+        /* The TP2 (8 heads) and TP4 (4 heads) cuts: a decode row, a decode batch and prefill. */
+        { "TP4 (4 heads) decode, 2048 slots", 1, 4, 8000, true, {} },
+        { "TP4 (4 heads) decode x4", 4, 4, 3000, true, { 15, 2048, 17, 0 } },
+        { "TP2 (8 heads) prefill 512 rows at 2048 slots", 512, 8, 20000, true, {}, 1.0f, 64 },
+        { "TP4 (4 heads) prefill 512 rows at 2048 slots", 512, 4, 20000, false, {}, 1.0f, 64 },
+        { "TP4 (4 heads) prefill 512 rows at 2048 slots", 512, 4, 20000, true, {}, 1.0f, 64 },
+        { "TP2 (8 heads) prefill 2048 rows at 2048 slots", 2048, 8, 40000, true, {}, 1.0f, 32 },
+        { "TP4 (4 heads) prefill 2048 rows at 2048 slots", 2048, 4, 40000, true, {}, 1.0f, 32 },
     };
     for (const auto& c : cases) mqa_case(r4d, ref, c, perf);
     mqa_identity_case(r4d);

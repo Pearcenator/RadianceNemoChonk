@@ -746,7 +746,8 @@ void perf(const KernelPlugin& r4d) {
     std::printf("\ntiming (us a launch, mean of 20 after one warm-up):\n");
     const RadKernelInfo* ck = r4d.row("gdp_chunk_k128_c64_bf16");
     const RadKernelInfo* uk = r4d.row("gdp_update_k128_bf16");
-    for (int H : { 24, 12, 40 }) {
+    /* 24 heads at TP1, 12 at TP2, 6 at TP4; 40 a wider model. */
+    for (int H : { 24, 12, 6, 40 }) {
         for (int M : { 512, 2048 }) {
             Case c{ "perf", true, { M } };
             c.H = H;
@@ -768,6 +769,16 @@ void perf(const KernelPlugin& r4d) {
             DevData dd(d);
             const float us = 1e3f * time_ms([&] { (void)launch_gdp(c, d, dd.bufs(), uk->launch); }, 20);
             std::printf("  gdp_update  heads %2d  decode M=1 x %2d sequences (verify)   %9.1f us\n", H, N, us);
+        }
+        /* A speculative verify: four rows a sequence (MTP depth 3). */
+        for (int N : { 1, 2 }) {
+            Case c{ "perf", false, std::vector<int>(N, 4) };
+            c.H = H;
+            c.edges = false;
+            const Data d = make(c);
+            DevData dd(d);
+            const float us = 1e3f * time_ms([&] { (void)launch_gdp(c, d, dd.bufs(), uk->launch); }, 20);
+            std::printf("  gdp_update  heads %2d  verify M=4 x %2d sequences            %9.1f us\n", H, N, us);
         }
     }
     /* The rest of the mixer: the conv and the output gate, against the libgeneric rows that

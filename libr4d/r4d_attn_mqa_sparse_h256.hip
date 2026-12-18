@@ -149,7 +149,12 @@ __global__ __launch_bounds__(kThreads) void mqa_sparse_h256_kernel(Meta M) {
     /* A thread's load items all touch the same key pair (kp = tid % 8): one slot lookup each a
      * tile. Chunk ch of a key row is dims 8 ch .. + 7 of [K | V]. */
     const int kp = tid & 7;
-    r4d_u32x4 pa[kIPT], pb[kIPT];
+    /* The tile in flight: the loads as they arrive (16 bytes an item for bf16, the 8 code bytes
+     * for FP8), consumed only at the next tile's LDS store, so the prefetch's latency hides
+     * behind this tile's products. The FP8 codes are widened to bf16 there, not here: widening
+     * at the load would wait on it. */
+    r4d_u32x4 pa[FP8 ? 1 : kIPT], pb[FP8 ? 1 : kIPT];
+    uint2 ca[FP8 ? kIPT : 1], cb[FP8 ? kIPT : 1];
     bool oka = false, okb = false;
     float sca[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, scb[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     auto fetch = [&](int kt) __attribute__((always_inline)) {
@@ -170,11 +175,11 @@ __global__ __launch_bounds__(kThreads) void mqa_sparse_h256_kernel(Meta M) {
 #pragma unroll
         for (int j = 0; j < kIPT; ++j) {
             const int ch = (tid >> 3) + j * (kThreads / 8);
-            pa[j] = pb[j] = (r4d_u32x4){ 0u, 0u, 0u, 0u };
             if constexpr (FP8) {
-                if (ra) pa[j] = fp8x8_bf16(*(const uint2*)(ra + ch * 8));
-                if (rb) pb[j] = fp8x8_bf16(*(const uint2*)(rb + ch * 8));
+                ca[j] = ra ? *(const uint2*)(ra + ch * 8) : make_uint2(0u, 0u);
+                cb[j] = rb ? *(const uint2*)(rb + ch * 8) : make_uint2(0u, 0u);
             } else {
+                pa[j] = pb[j] = (r4d_u32x4){ 0u, 0u, 0u, 0u };
                 if (ra) pa[j] = *(const r4d_u32x4*)(ra + ch * 16);
                 if (rb) pb[j] = *(const r4d_u32x4*)(rb + ch * 16);
             }
@@ -198,17 +203,25 @@ __global__ __launch_bounds__(kThreads) void mqa_sparse_h256_kernel(Meta M) {
 #pragma unroll
         for (int j = 0; j < kIPT; ++j) {
             const int ch = (tid >> 3) + j * (kThreads / 8);
+            r4d_u32x4 xa, xb;
+            if constexpr (FP8) {
+                xa = fp8x8_bf16(ca[j]);   /* a zero code dword widens to zeros */
+                xb = fp8x8_bf16(cb[j]);
+            } else {
+                xa = pa[j];
+                xb = pb[j];
+            }
             if (ch < kD / 8) {
-                *(r4d_u32x4*)(s_k + (2 * kp) * kKS + ch * 16)     = pa[j];
-                *(r4d_u32x4*)(s_k + (2 * kp + 1) * kKS + ch * 16) = pb[j];
+                *(r4d_u32x4*)(s_k + (2 * kp) * kKS + ch * 16)     = xa;
+                *(r4d_u32x4*)(s_k + (2 * kp + 1) * kKS + ch * 16) = xb;
             } else {
                 /* V^T: dim row d holds the tile's 16 keys, two a dword (key 2 kp low) */
                 const int d0 = (ch - kD / 8) * 8;
                 unsigned* col = (unsigned*)(s_vt + d0 * kVS) + kp;
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    col[(2 * q) * (kVS / 4)]     = (pa[j][q] & 0xffffu) | (pb[j][q] << 16);
-                    col[(2 * q + 1) * (kVS / 4)] = (pa[j][q] >> 16) | (pb[j][q] & 0xffff0000u);
+                    col[(2 * q) * (kVS / 4)]     = (xa[q] & 0xffffu) | (xb[q] << 16);
+                    col[(2 * q + 1) * (kVS / 4)] = (xa[q] >> 16) | (xb[q] & 0xffff0000u);
                 }
             }
         }
