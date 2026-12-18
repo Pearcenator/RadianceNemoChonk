@@ -70,8 +70,10 @@
 #include "rad_block_vision.h"
 #include "rad_block_ml5_mtp.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -396,6 +398,9 @@ struct Model {
     WideJunction fin{};
     /* The draft head and its layer (index n_sub), declared only when the deployment speculates. */
     bool         want_mtp = false, have_mtp = false;
+    /* The draft-vocab option: this rank's share of the shortlist the MTP head drafts over
+     * (read_draft_vocab), ascending; empty for the whole vocabulary. */
+    std::vector<int32_t> draft_vocab;
     Ml5Mtp       mtp{};
     Sdsa         mtp_sdsa{};
     Sdsa::Config mtp_sdsa_cfg{};
@@ -529,6 +534,43 @@ static WideWrite::Src write_src(Names& nm, int i, const char* conn) {
  * same blocks as the trunk's, over the same scratch, binding the same core and index cache groups
  * at its own layer, its weights under `mtp_layers.0` and its declared names under the `mtp` scope.
  * Declared after the trunk's head, in the order draft_pass issues it. */
+/* The draft-vocab option: a file of token ids, most frequent first, one a line (e.g. counted over
+ * a mixed corpus with the checkpoint's tokenizer). The MTP head then drafts over the first
+ * `draft-vocab-rows` of them, each rank holding every world-th (rank r: entries r, r + world, ...),
+ * sorted ascending: about rows / world rows of the head a rank where the vocab-split head reads
+ * n_vocab / world. The verify is unchanged, so the output is the same; only how often a draft is
+ * right moves (a next token outside the list cannot be drafted). Repeated or out-of-range ids are
+ * dropped; a list shorter than the rows asked uses all of it. */
+static int read_draft_vocab(const RadModelMeta* meta, const Geom& g, int rank, int world,
+                            std::vector<int32_t>* out) {
+    out->clear();
+    const char* path = rad_param_gets(meta->options, meta->n_options, "draft-vocab", "");
+    if (!path || !*path) return RAD_OK;
+    const int64_t want = rad_param_geti(meta->options, meta->n_options, "draft-vocab-rows", 49152);
+    std::ifstream f(path);
+    if (!f) {
+        fprintf(stderr, "radiance: mistrallarge5: draft-vocab '%s' cannot be read\n", path);
+        return RAD_E_INVAL;
+    }
+    std::vector<int32_t> ranked;
+    std::vector<uint8_t> seen((size_t)g.n_vocab_all, 0);
+    for (long long id; (int64_t)ranked.size() < want && f >> id;)
+        if (id >= 0 && id < g.n_vocab_all && !seen[(size_t)id]) {
+            seen[(size_t)id] = 1;
+            ranked.push_back((int32_t)id);
+        }
+    /* Whole rows a rank: every rank's table and head the same height. */
+    const size_t n = ranked.size() / (size_t)world * (size_t)world;
+    if (n < (size_t)world) {
+        fprintf(stderr, "radiance: mistrallarge5: draft-vocab '%s' holds fewer than %d usable ids\n",
+                path, world);
+        return RAD_E_INVAL;
+    }
+    for (size_t i = (size_t)rank; i < n; i += (size_t)world) out->push_back(ranked[i]);
+    std::sort(out->begin(), out->end());
+    return RAD_OK;
+}
+
 static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     auto& g = m.g;
     const int l = (int)m.s.n_sub;
@@ -540,6 +582,10 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     w.branch = m.y;
     w.token = m.token;
     w.head = m.head;
+    if (w.coupled && !m.draft_vocab.empty()) {
+        w.head_src = m.nm.f("output.weight");
+        w.vocab = m.draft_vocab;
+    }
     w.act = m.act;
     w.route = m.route;
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
@@ -601,6 +647,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(check_mtp(meta));
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
+    if (m.want_mtp) RAD_ARCH_TRY(read_draft_vocab(meta, g, ctx->rank, world, &m.draft_vocab));
     /* geom_from checked the SDSA core's heads (n_head / world, the one KV head replicated). */
     /* --kv-cache-dtype: the SDSA core cache is bf16 or the FP8 row; nothing else has an attention
      * row here, so another is refused rather than served as bf16. */
@@ -815,6 +862,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         m.vision.step(c, batch);
         return;
     }
+    if (m.have_mtp) m.mtp.upload_vocab(c);
     if (batch->draft_pass) {
         draft_pass(c, m, batch);
         return;
@@ -887,6 +935,17 @@ RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_CHAT_FORMAT(mistrallarge5)
 /* The release's bf16 trunk as stored (descriptor ""), and the IQ8R recipe's int8 trunk
  * (descriptor w8a8_fwht128, docs/ARCHITECTURES.md). */
+static const RadOptionSpec kOptions[] = {
+    { "draft-vocab", RAD_OPT_STRING, "", nullptr, 0,
+      "a file of token ids, most frequent first: the MTP head drafts over its first "
+      "draft-vocab-rows (coupled drafting; the output is unchanged)" },
+    { "draft-vocab-rows", RAD_OPT_INT, "49152", nullptr, 0,
+      "how many of draft-vocab's ids the MTP head drafts over, split evenly over the ranks" },
+};
+extern "C" int rad_plugin_option_count(void) { return 2; }
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return i >= 0 && i < 2 ? &kOptions[i] : nullptr;
+}
 RAD_ARCH_PLUGIN_CLAIMS(mistrallarge5, "0.1.0",
                        "Mistral Large 5 (NemoChonk-Nano): GDP linear attention, DSA sparse MQA, "
                        "shortcut latent MoE, 3-stream wide residual",
