@@ -543,6 +543,42 @@ TEST(mistrallarge5_probe_opts_into_shape_probes) {
  * shortcut MoE at layer 9 (the cut's n_sub), its tensors under mtp_* and mtp_layers.0, its names
  * under the `mtp` scope; a trunk step of three sequences of 4 rows (a prefill chunk: the verify
  * form is refused), the history pass over it and rounds 2 and 3 are lint-clean. */
+/* The checkpoint's caches (dsa.fp8_kv_cache 1, mtp.dsa.fp8_kv_cache 0, as the release states): at
+ * --kv-cache-dtype fp8 the trunk's SDSA layers store the 528-byte FP8 row and the MTP head a bf16
+ * [K | V] row in a core group of its own, the indexer group shared; without the flag both are bf16
+ * in one group. Both step lint-clean. */
+TEST(mistrallarge5_mtp_head_keeps_its_bf16_cache_beside_an_fp8_trunk) {
+    for (const bool fp8 : { true, false }) {
+        Chonk f;
+        f.kv.set("dsa.fp8_kv_cache", "1");
+        f.kv.set("mtp.dsa.fp8_kv_cache", "0");
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 3;
+        if (fp8) ctx.kv_dtype = RAD_F8E4M3;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        mistrallarge5::Shape s9;
+        REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
+        CHECK_EQ(count_ops(b, "kv_store_fp8ds"), fp8 ? s9.n_sdsa : 0);
+        CHECK_EQ(count_ops(b, "kv_store"), fp8 ? 1 : s9.n_sdsa + 1);
+        int core = 0, core_u8 = 0, index = 0;
+        for (const RecKV& k : b.kv_groups) {
+            if (k.name.find("kv_sdsa_core") != std::string::npos) {
+                ++core;
+                core_u8 += k.d.dtype == RAD_U8;
+            }
+            index += k.name.find("kv_sdsa_index") != std::string::npos;
+        }
+        CHECK_EQ(core, fp8 ? 2 : 1);
+        CHECK_EQ(core_u8, fp8 ? 1 : 0);
+        CHECK_EQ(index, 1);
+        auto trunk = kit(b, { 1, 1 }, { 8 });
+        auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+    }
+}
+
 TEST(mistrallarge5_declares_and_steps_the_mtp_head) {
     Chonk f;
     for (int world : { 1, 2, 4 })

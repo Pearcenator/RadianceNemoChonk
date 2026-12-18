@@ -102,6 +102,10 @@ struct Shape {
     NemoChonkFfnShape moe{};          /* the routed and shared geometry (dense_ff = the `-` width) */
     int n_gdp = 0, n_sdsa = 0, n_dense = 0, n_moe = 0;
     int n_mtp = 0;                    /* mtp.n_layers: 1 when the checkpoint carries the head */
+    /* dsa.fp8_kv_cache: the trunk's core cache is the 528-byte FP8 row (K and V E4M3 at a scale
+     * per 128) in the checkpoint's own serving, so --kv-cache-dtype fp8 is its reference cache.
+     * mtp.dsa.fp8_kv_cache 0: the MTP head's is bf16, and it stays so under that flag. */
+    bool fp8_kv = false, mtp_kv_bf16 = false;
 };
 
 static const char* gets(const RadModelMeta* m, const char* k) { return rad_meta_gets(m, k, ""); }
@@ -168,6 +172,9 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.clamp = rad_meta_getf(meta, "squared_relu_tanh_clamp_scale", 0.0);
 
     s.n_mtp = (int)rad_meta_geti(meta, "mtp.n_layers", 0);
+    s.fp8_kv = rad_meta_geti(meta, "dsa.fp8_kv_cache", 0) != 0;
+    s.mtp_kv_bf16 = has(meta, "mtp.dsa.fp8_kv_cache") &&
+                    rad_meta_geti(meta, "mtp.dsa.fp8_kv_cache", 0) == 0;
     s.wr.streams = rad_meta_geti(meta, "residual.wide_residual.num_residuals", 0);
     s.wr.max_forget = rad_meta_getf(meta, "residual.wide_residual.retention.max_forget", -1.0);
 
@@ -391,6 +398,8 @@ struct Model {
     bool         want_mtp = false, have_mtp = false;
     Ml5Mtp       mtp{};
     Sdsa         mtp_sdsa{};
+    Sdsa::Config mtp_sdsa_cfg{};
+    Sdsa::Caches mtp_caches{};   /* its own core group when its row differs from the trunk's */
     NemoChonkMoe mtp_moe{};
 };
 static std::unique_ptr<Model> models[MAX_SLOTS];
@@ -534,9 +543,17 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     w.act = m.act;
     w.route = m.route;
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
+    /* A group holds one row format: a head whose core row differs from the trunk's gets its own
+     * core group (the indexer's is the same FP8 row on both, so it stays shared). */
+    Sdsa::Caches* hc = &m.sdsa_caches;
+    if (m.mtp_sdsa_cfg.fp8_kv != m.sdsa_cfg.fp8_kv) {
+        m.mtp_caches = Sdsa::Caches{};
+        m.mtp_caches.index = m.sdsa_caches.index;
+        hc = &m.mtp_caches;
+    }
     RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
-                                    m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), &m.sdsa_caches,
-                                    m.sdsa_cfg));
+                                    m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), hc,
+                                    m.mtp_sdsa_cfg));
     RAD_ARCH_TRY(m.mtp.declare_join(b));
     /* The head sums routed + shared itself (one stream, no wide write to do it). */
     NemoChonkMoe::Config mc = m.moe_cfg;
@@ -585,11 +602,32 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
     /* geom_from checked the SDSA core's heads (n_head / world, the one KV head replicated). */
+    /* --kv-cache-dtype: the SDSA core cache is bf16 or the FP8 row; nothing else has an attention
+     * row here, so another is refused rather than served as bf16. */
+    {
+        const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
+        if (kvdt != RAD_BF16 && kvdt != RAD_F8E4M3) {
+            if (kvdt != RAD_DT_INVALID)
+                fprintf(stderr, "radiance: mistrallarge5: --kv-cache-dtype %s: this model's "
+                                "attention cache is bf16 or the FP8 row (fp8)\n",
+                        rad_dtype_name(kvdt));
+            return RAD_E_UNSUPPORTED;
+        }
+        g.kv_dtype = rad_dtype_name(kvdt);
+    }
 
     m.gdp_cfg = s.gdp;
     m.gdp_cfg.n_head = s.gdp.n_head_all / world;
     m.moe_shape = s.moe;
+    /* The trunk's core cache: the FP8 row at --kv-cache-dtype fp8, else bf16. The MTP head keeps a
+     * bf16 one where its checkpoint says it was served so (Shape::mtp_kv_bf16). */
     m.sdsa_cfg.fp8_kv = Sdsa::fp8_kv_default(g);
+    m.mtp_sdsa_cfg = m.sdsa_cfg;
+    m.mtp_sdsa_cfg.fp8_kv = m.sdsa_cfg.fp8_kv && !s.mtp_kv_bf16;
+    if (s.fp8_kv && !m.sdsa_cfg.fp8_kv && s.n_sdsa && ctx->rank == 0)
+        fprintf(stderr, "radiance: mistrallarge5: the checkpoint's attention cache is the FP8 row "
+                        "(dsa.fp8_kv_cache); this deployment holds it in %s -- "
+                        "--kv-cache-dtype fp8 serves the checkpoint's own\n", g.kv_dtype);
     if (s.n_moe || m.want_mtp)
         RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, &m.moe_cfg));
     /* The routed and shared updates are summed in the wide write (§4.5), not in the MoE, and the
@@ -829,6 +867,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * quantiser: libr4d's rad_kernel_chain); 3 MTP rows went from 96.8 / 89.3 / 153.7 / 126.0 to
      * 103.1 / 95.2 / 163.6 / 134.0 tok/s on the four reference prompts, greedy output unchanged. */
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    /* --kv-cache-dtype fp8: the SDSA core cache as the 528-byte FP8 row (rad_block_sdsa.h), the
+     * checkpoint's own where it says dsa.fp8_kv_cache. */
+    out->kv_fp8_ok = 1;
     if (PixtralNative::present(meta)) {
         if (rad_meta_geti(meta, "vision_encoder.spatial_merge_size", 0) != 2)
             return RAD_E_UNSUPPORTED;
