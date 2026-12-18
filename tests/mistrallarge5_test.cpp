@@ -379,6 +379,44 @@ TEST(mistrallarge5_serves_an_iq8r_trunk) {
         }
 }
 
+/* The IQ8R-head recipe (nemochonk-nano-iq8r-head.recipe): the trunk as above and output.weight int8
+ * with a bf16 scale per (row, 128 of K), unrotated. The head is declared at int8 at one and two
+ * ranks, with and without the MTP head, and the draft reads the same declared head as the trunk. */
+TEST(mistrallarge5_serves_an_int8_head) {
+    Chonk f;
+    for (int spec : { 0, 3 })
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            iq8r_encs(b);
+            /* The entries match by substring, first wins: attn_output must not take the head's. */
+            b.encs.insert(b.encs.begin(),
+                          { { "attn_output.weight", rad_enc_plain(RAD_BF16) },
+                            { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } });
+            RadBuildCtx ctx = build_ctx(rank, world);
+            ctx.max_spec = spec;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const mistrallarge5::Model& m = *mistrallarge5::models[rank];
+            CHECK_EQ(b.weights[m.head - 1].d.dtype, (uint32_t)RAD_I8);
+            CHECK(m.trunk_i8);
+            if (spec) {
+                CHECK(m.have_mtp);
+                CHECK_EQ(m.mtp.w.head, m.head);   /* one head, the draft's and the trunk's */
+            }
+            auto trunk = kit(b, { 1, 1 }, { 8 });
+            auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, world);
+            CHECK_PASSES(b, v);
+            if (spec) {
+                auto ver = kit(b, {}, std::vector<int>(2, 4), 40);
+                auto his = history_pass(b, *ver);
+                auto r2 = round_pass(b, 2, 2);
+                auto w = run_passes(b, mistrallarge5::step, { ver.get(), his.get(), r2.get() },
+                                    rank, world);
+                CHECK_PASSES(b, w);
+            }
+        }
+}
+
 /* Every op the skeleton (with the placeholders) declares is in libref's vocabulary, so a CPU-only
  * engine could start it: the wide-residual ops included. */
 TEST(mistrallarge5_declares_on_librefs_vocabulary) {
