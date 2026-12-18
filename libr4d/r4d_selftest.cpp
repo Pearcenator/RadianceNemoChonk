@@ -32709,6 +32709,217 @@ static void ar_junction_quant_case(const Plugin& pl, const std::vector<int>& dev
     }
 }
 
+/* ar_wres_write_read_rmsnorm: two ranks, each with its own partial x, against the exact
+ * all-reduce's bytes (bf16(float + float), what ar_oneshot_2rank_exact stores) fed as u to the
+ * single-rank junction row (wres_write_read_rmsnorm_bf16, itself byte-checked against libref):
+ * every rank's x, streams and port outputs must be those bytes. `iters` > 0 also times the fused
+ * launch against ar_oneshot_2rank_exact + the junction row, both cards at once. */
+struct ArWres {
+    const RadKernelInfo *row = nullptr, *ar = nullptr, *jr = nullptr;
+    int rank = 0, dev = 0, ports = 1, iters = 0;
+    int64_t M = 0, n = 0, ns = 3;
+    bool u2 = false, chain = false;
+    const std::vector<uint16_t> *s_in = nullptr, *v_in = nullptr;
+    const std::vector<float> *wl = nullptr, *rl = nullptr, *r0 = nullptr, *r1 = nullptr,
+                             *g0 = nullptr, *g1 = nullptr;
+    std::vector<uint16_t> x_in, x_out, s_out, y0_out, y1_out;
+    void *inst = nullptr, *ar_inst = nullptr;
+    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+    double us_fused = -1.0, us_pair = -1.0;
+};
+
+static void ar_wres_worker(ArWres* t) {
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    const int64_t M = t->M, n = t->n, ns = t->ns;
+    std::vector<RadParam> ps = { PI("world_size", 2), PI("M", M), PI("n", n), PI("streams", ns),
+                                 PF("max_forget", 0.1), PF("eps", 1e-5), PS("dtype", "bf16") };
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, 2, &t->inst);
+    if (t->rc_init != RAD_OK) return;
+    if (t->chain) ps.push_back(PI("chain", 1));
+    const size_t xb = (size_t)(M * n * 2), sb = (size_t)(M * ns * n * 2);
+    std::vector<void*> mem;
+    auto put = [&](const void* h, size_t bytes) -> void* {
+        void* d = nullptr;
+        if (hipMalloc(&d, bytes) != hipSuccess) return nullptr;
+        mem.push_back(d);
+        if (h) st_memcpy(d, h, bytes, hipMemcpyHostToDevice);
+        else st_memset(d, 0, bytes);
+        return d;
+    };
+    void *dx = put(t->x_in.data(), xb), *dv = put(t->v_in->data(), xb),
+         *dwl = put(t->wl->data(), (size_t)ns * 4), *drl = put(t->rl->data(), (size_t)ns * 4),
+         *ds = put(t->s_in->data(), sb), *dr0 = put(t->r0->data(), (size_t)ns * 4),
+         *dg0 = put(t->g0->data(), (size_t)n * 4), *dy0 = put(nullptr, xb),
+         *dr1 = put(t->r1->data(), (size_t)ns * 4), *dg1 = put(t->g1->data(), (size_t)n * 4),
+         *dy1 = put(nullptr, xb);
+    for (void* d : { dx, dv, dwl, drl, ds, dr0, dg0, dy0, dr1, dg1, dy1 })
+        if (!d) { t->rc_launch = RAD_E_NOMEM; for (void* m : mem) st_free(m); return; }
+    std::vector<RadTensor> ts(11);
+    ts[0] = T(dx, RAD_BF16, { M, n });
+    if (t->u2) ts[1] = T(dv, RAD_BF16, { M, n }); else absent(ts[1]);
+    ts[2] = T(dwl, RAD_F32, { ns }); ts[3] = T(drl, RAD_F32, { ns });
+    ts[4] = T(ds, RAD_BF16, { M, ns * n });
+    ts[5] = T(dr0, RAD_F32, { ns }); ts[6] = T(dg0, RAD_F32, { n }); ts[7] = T(dy0, RAD_BF16, { M, n });
+    ts[8] = T(dr1, RAD_F32, { ns }); ts[9] = T(dg1, RAD_F32, { n }); ts[10] = T(dy1, RAD_BF16, { M, n });
+    RadArgs a{};
+    a.t = ts.data(); a.n_t = t->ports == 2 ? 11 : 8;
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.instance = t->inst; a.rank = t->rank; a.world_size = 2;
+    t->rc_launch = t->row->launch(&a, nullptr);
+    st_stream_sync(nullptr);
+    t->x_out.resize((size_t)(M * n)); t->s_out.resize((size_t)(M * ns * n));
+    t->y0_out.resize((size_t)(M * n)); t->y1_out.resize((size_t)(M * n));
+    st_memcpy(t->x_out.data(), dx, xb, hipMemcpyDeviceToHost);
+    st_memcpy(t->s_out.data(), ds, sb, hipMemcpyDeviceToHost);
+    st_memcpy(t->y0_out.data(), dy0, xb, hipMemcpyDeviceToHost);
+    st_memcpy(t->y1_out.data(), dy1, xb, hipMemcpyDeviceToHost);
+    if (t->rc_launch == RAD_OK && t->iters > 0) {
+        /* Both ranks issue the same launches in the same order (st_time_us: iters untimed, iters
+         * timed), so every handshake has its peer. x doubles each pass; the timing does not care. */
+        t->us_fused = st_time_us([&](int) { (void)t->row->launch(&a, nullptr); }, t->iters, nullptr);
+        std::vector<RadParam> pa = { PI("world_size", 2), PI("numel", M * n), PS("dtype", "bf16"),
+                                     PI("exact", 1) };
+        if (t->ar && t->jr && t->ar->init(pa.data(), (int)pa.size(), t->rank, 2, &t->ar_inst) == RAD_OK) {
+            RadTensor ta[2] = { T(dx, RAD_BF16, { M * n }), T(dx, RAD_BF16, { M * n }) };
+            RadArgs aa{};
+            aa.t = ta; aa.n_t = 2; aa.p = pa.data(); aa.n_p = (int)pa.size();
+            aa.instance = t->ar_inst; aa.rank = t->rank; aa.world_size = 2;
+            std::vector<RadParam> pj(ps.begin() + 1, ps.end());
+            RadArgs aj = a;
+            aj.p = pj.data(); aj.n_p = (int)pj.size(); aj.instance = nullptr; aj.world_size = 1;
+            t->us_pair = st_time_us([&](int) {
+                (void)t->ar->launch(&aa, nullptr);
+                (void)t->jr->launch(&aj, nullptr);
+            }, t->iters, nullptr);
+        }
+    }
+    for (void* m : mem) st_free(m);
+}
+
+static void ar_wres_case(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                         int iters = 0) {
+    const RadKernelInfo* row = find(pl, name);
+    const RadKernelInfo* jr = find(pl, "wres_write_read_rmsnorm_bf16");
+    const RadKernelInfo* ar = find(pl, "ar_oneshot_2rank_exact");
+    if (!row || !jr) { ok(name, false, "row absent"); return; }
+    if (devs.size() < 2) { skip(name, "needs 2 gfx1201 cards"); return; }
+    const size_t nl = std::strlen(name);
+    const bool host = nl > 5 && std::strcmp(name + nl - 5, "_host") == 0;
+    if (!host && !ar_peer_path_ok(devs, 2)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
+    struct Form { int64_t M; bool u2; int ports; bool chain; };
+    std::vector<Form> forms = { { 1, false, 1, false }, { 1, true, 2, false }, { 4, true, 1, true },
+                                { 4, false, 2, true }, { 8, true, 2, false }, { 64, false, 1, true },
+                                { 300, true, 2, false }, { 600, false, 1, false } };
+    /* Timed: the plain forms both ways. A chained form reads its record past its own arguments
+     * (RAD_CHAIN_KARG_OFF), which only the engine's launches reserve; thousands of them from here
+     * reach the end of the runtime's kernarg pool and fault. The chain is measured end to end. */
+    if (iters > 0) forms = { { 1, false, 1, false }, { 1, true, 2, false }, { 4, false, 1, false },
+                             { 4, true, 2, false }, { 512, true, 2, false } };
+    const int64_t n = 3072, ns = 3;
+    for (const Form& f : forms) {
+        const int64_t M = f.M;
+        const std::string at = fmt("%s M=%lld n=%lld streams=%lld u2=%d ports=%d%s", name,
+                                   (long long)M, (long long)n, (long long)ns, (int)f.u2, f.ports,
+                                   f.chain ? " chained" : "");
+        std::vector<uint16_t> s((size_t)(M * ns * n)), v((size_t)(M * n));
+        nc_elem::fill(s, M, ns * n, ns * n, 0x3a1u + (uint64_t)M, 4.0f, false);
+        nc_elem::fill(v, M, n, n, 0x3c9u + (uint64_t)M, 2.0f, false);
+        std::vector<std::vector<uint16_t>> hx(2, std::vector<uint16_t>((size_t)(M * n)));
+        for (int r = 0; r < 2; ++r) nc_elem::fill(hx[(size_t)r], M, n, n, 0x3b7u + 7u * r + (uint64_t)M, 2.0f, false);
+        std::vector<uint16_t> xsum((size_t)(M * n));
+        for (int64_t i = 0; i < M * n; ++i)
+            xsum[(size_t)i] = h_to_bf16(h_bf16(hx[0][(size_t)i]) + h_bf16(hx[1][(size_t)i]));
+        std::vector<float> wl((size_t)ns), rl((size_t)ns), r0((size_t)ns), r1((size_t)ns);
+        for (int64_t k = 0; k < ns; ++k) {
+            wl[(size_t)k] = 0.9f * (float)k - 1.1f;
+            rl[(size_t)k] = 2.5f - 1.3f * (float)k;
+            r0[(size_t)k] = k == 0 ? 9.0f : 1.7f * (float)(k - 1) - 1.3f;
+            r1[(size_t)k] = -0.4f + 0.8f * (float)k;
+        }
+        std::vector<float> g0((size_t)n), g1((size_t)n);
+        for (int64_t i = 0; i < n; ++i) {
+            g0[(size_t)i] = 0.25f + (float)((i * 37) % 101) / 50.0f;
+            g1[(size_t)i] = 1.5f - (float)((i * 13) % 89) / 60.0f;
+        }
+        /* The oracle: the single-rank junction row over the summed x, on the first card. */
+        st_set_device(devs[0]);
+        std::vector<RadParam> pj = { PI("M", M), PI("n", n), PI("streams", ns), PF("max_forget", 0.1),
+                                     PF("eps", 1e-5), PS("dtype", "bf16") };
+        void *du = dput(xsum), *dv = dput(v), *dwl = dput(wl), *drl = dput(rl), *ds = dput(s),
+             *dr0 = dput(r0), *dg0 = dput(g0), *dr1 = dput(r1), *dg1 = dput(g1),
+             *dy0 = dput(std::vector<uint16_t>((size_t)(M * n), 0)),
+             *dy1 = dput(std::vector<uint16_t>((size_t)(M * n), 0));
+        std::vector<RadTensor> tj(11);
+        tj[0] = T(du, RAD_BF16, { M, n });
+        if (f.u2) tj[1] = T(dv, RAD_BF16, { M, n }); else absent(tj[1]);
+        tj[2] = T(dwl, RAD_F32, { ns }); tj[3] = T(drl, RAD_F32, { ns });
+        tj[4] = T(ds, RAD_BF16, { M, ns * n });
+        tj[5] = T(dr0, RAD_F32, { ns }); tj[6] = T(dg0, RAD_F32, { n }); tj[7] = T(dy0, RAD_BF16, { M, n });
+        tj[8] = T(dr1, RAD_F32, { ns }); tj[9] = T(dg1, RAD_F32, { n }); tj[10] = T(dy1, RAD_BF16, { M, n });
+        RadArgs aj{};
+        aj.t = tj.data(); aj.n_t = f.ports == 2 ? 11 : 8; aj.p = pj.data(); aj.n_p = (int)pj.size();
+        aj.world_size = 1;
+        const int rj = jr->launch(&aj, nullptr);
+        if (st_stream_sync(nullptr) != hipSuccess || rj != RAD_OK) {
+            ok((at + ": the single-rank junction").c_str(), false, fmt("rc=%d", rj));
+            dfree_all();
+            continue;
+        }
+        const std::vector<uint16_t> want_s = dget<uint16_t>(ds, s.size());
+        const std::vector<uint16_t> want_y0 = dget<uint16_t>(dy0, (size_t)(M * n));
+        const std::vector<uint16_t> want_y1 = dget<uint16_t>(dy1, (size_t)(M * n));
+        dfree_all();
+
+        std::vector<ArWres> t(2);
+        std::vector<std::thread> th;
+        for (int r = 0; r < 2; ++r) {
+            ArWres& x = t[(size_t)r];
+            x.row = row; x.ar = ar; x.jr = jr; x.rank = r; x.dev = devs[(size_t)r];
+            x.M = M; x.n = n; x.ns = ns; x.u2 = f.u2; x.ports = f.ports; x.chain = f.chain;
+            x.iters = iters;
+            x.s_in = &s; x.v_in = &v; x.wl = &wl; x.rl = &rl; x.r0 = &r0; x.r1 = &r1;
+            x.g0 = &g0; x.g1 = &g1; x.x_in = hx[(size_t)r];
+            th.emplace_back(ar_wres_worker, &x);
+        }
+        for (std::thread& x : th) x.join();
+        st_set_device(devs[0]);
+        bool up = true;
+        std::string rcs;
+        for (const ArWres& x : t) {
+            up = up && x.rc_init == RAD_OK && x.rc_launch == RAD_OK;
+            rcs += std::to_string(x.rc_init) + "/" + std::to_string(x.rc_launch) + " ";
+        }
+        ok((at + " init and launch").c_str(), up, "init/launch rc " + rcs);
+        if (up) {
+            int64_t bx = 0, bs = 0, by = 0;
+            for (const ArWres& x : t) {
+                for (int64_t i = 0; i < M * n; ++i) {
+                    bx += x.x_out[(size_t)i] != xsum[(size_t)i];
+                    by += x.y0_out[(size_t)i] != want_y0[(size_t)i];
+                    if (f.ports == 2) by += x.y1_out[(size_t)i] != want_y1[(size_t)i];
+                }
+                for (size_t i = 0; i < want_s.size(); ++i) bs += x.s_out[i] != want_s[i];
+            }
+            ok((at + ": every rank holds the all-reduce's and the junction's bytes").c_str(),
+               bx == 0 && bs == 0 && by == 0,
+               fmt("x %lld, streams %lld, outputs %lld differ", (long long)bx, (long long)bs,
+                   (long long)by));
+            if (iters > 0)
+                std::printf("        M=%-4lld u2=%d ports=%d%s   all_reduce + junction  r0 %8.2f r1 %8.2f us"
+                            "  ->  fused  r0 %8.2f r1 %8.2f us\n", (long long)M, (int)f.u2, f.ports,
+                            f.chain ? " chained" : "        ", t[0].us_pair, t[1].us_pair,
+                            t[0].us_fused, t[1].us_fused);
+        }
+        for (ArWres& x : t) {
+            if (x.inst && row->fini) row->fini(x.inst);
+            if (x.ar_inst && ar && ar->fini) ar->fini(x.ar_inst);
+        }
+    }
+}
+
 /* Two engines in one process, each its own tensor-parallel group, declaring the same mhc_post
  * tuple: each group's ranks must rendezvous with their own and get their own instance. The mHC
  * init reuses any cached instance at least as wide (acquire_at_least), so this is the case that
@@ -41782,6 +41993,13 @@ static void device_phase(const Plugin& pl) {
     }
     /* And its bf16 form (ar_rmsnorm), whose norm half is the same device function unquantised. */
     skip_pair("ar_rmsnorm_bf16", "two-rank fusion: needs a peer rank");
+    /* NemoChonk-Nano's junction with its branch's all-reduce folded in. */
+    for (const char* n : { "ar_wres_write_read_rmsnorm_bf16", "ar_wres_write_read_rmsnorm_bf16_host" }) {
+        if (!sel(n)) continue;
+        if (!g_case) std::printf("\ncross-rank, fused with the wide-residual junction\n");
+        std::printf("  %s\n", n);
+        ar_wres_case(pl, devs, n);
+    }
 
     dfree_all();
 }
@@ -42151,6 +42369,8 @@ static void usage(void) {
                 "             output (`= old` or DIFFERS). The router fusion takes M <= 128.\n"
                 "  --perfnemochonk [iters]: NemoChonk-Nano's relu2_clamped, wres_read/_write and the\n"
                 "             routed MXFP4 chain at decode and prefill shapes, checked and timed\n"
+                "  --perfarwres [iters]: ar_wres_write_read_rmsnorm on the first two cards against\n"
+                "             ar_oneshot_2rank_exact + wres_write_read_rmsnorm, checked and timed\n"
                 "  --perfkda M [iters]:  kda_update at GLM's TP8 shape: prefill of M tokens (one\n"
                 "             sequence, and three anchored) and the 8x6 verify step, timed.\n"
                 "  --perfproject M [iters]:  mla_project at GLM's TP8 shape, both modes, timed.\n"
@@ -42253,6 +42473,7 @@ int main(int argc, char** argv) {
     int mf_it = 200;
     long long kda_m = 0, proj_m = 0;
     int nc_it = 0;                            /* --perfnemochonk */
+    int arw_it = 0;                           /* --perfarwres */
     int kda_it = 50, proj_it = 100;
     /* Six children a card: at eight, the cards' 16 SDMA queues run out (the driver logs "No more
      * SDMA queue to allocate") and a run is barely shorter. */
@@ -42452,6 +42673,9 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--perfnemochonk")) {
             nc_it = 20;
             opt_int(i, nc_it);
+        } else if (!std::strcmp(argv[i], "--perfarwres")) {
+            arw_it = 2000;
+            opt_int(i, arw_it);
         } else if (!std::strcmp(argv[i], "--perfkda") || !std::strcmp(argv[i], "--perfproject")) {
             if (i + 1 >= argc) { usage(); return 2; }
             const bool kda = !std::strcmp(argv[i], "--perfkda");
@@ -42621,6 +42845,19 @@ int main(int argc, char** argv) {
     RUN_PERF_MODE(mf_m, "MoE fusion timing", { moefuse_perf(pl, mf_m, mf_it); dfree_all(); }, g_fail ? 1 : 0);
     RUN_PERF_MODE(nc_it > 0, "NemoChonk timing", { g_plugin = path; nemochonk_perf(pl, nc_it); dfree_all(); },
                   g_fail ? 1 : 0);
+    RUN_PERF_MODE(arw_it > 0, "fused all-reduce junction timing", {
+        int nd = 0;
+        std::vector<int> devs;
+        if (hipGetDeviceCount(&nd) == hipSuccess)
+            for (int d = 0; d < nd; ++d) {
+                hipDeviceProp_t p;
+                if (hipGetDeviceProperties(&p, d) == hipSuccess && arch_matches_selftest(p.gcnArchName))
+                    devs.push_back(d);
+            }
+        std::printf("\nar_wres_write_read_rmsnorm_bf16, %d timed launches a rank (warm)\n", arw_it);
+        ar_wres_case(pl, devs, "ar_wres_write_read_rmsnorm_bf16", arw_it);
+        dfree_all();
+    }, g_fail ? 1 : 0);
     RUN_PERF_MODE(kda_m || proj_m, "kda_update and mla_project timing", {
         if (kda_m) kda_perf(pl, kda_m, kda_it);
         if (proj_m) project_perf(pl, proj_m, proj_it);

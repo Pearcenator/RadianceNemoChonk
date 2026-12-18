@@ -827,6 +827,13 @@ int  r4d_ar_rmsnorm_bf16(long peer_scratch, long my_scratch, long peer_flags, lo
                          int w_f32, int r_ld, int y_ld, long stream,
                          int nblocks, int nthreads, int drain, int acq, long stage = 0,
                          int chain = 0);
+// And with NemoChonk-Nano's wide-residual junction after it (r4d_ar_wres.hip): `a` carries
+// wres_write_read_rmsnorm's operands with the message x as u (tight [M][n], reduced in place),
+// the rest the instance's transport. 0, or -1 a broken operand, -2 an untaken shape, -4 the launch.
+int  r4d_ar_wres_write_read_rmsnorm(const struct RadArgs* a, long peer_scratch, long my_scratch,
+                                    long peer_flags, long my_flags, long seq_ctrs,
+                                    long slot_stride16, long max_numel, int max_blocks,
+                                    int nblocks, int drain, long stage, long stream);
 
 // The same IPC with the sandwich-norm junction after it (r4d_rmsnorm_quant_i8.hip): post-norm of
 // the reduced `x` (`wp`), the residual add, the [1] scalar (`sc`), the norm (`w`) and the w4a8

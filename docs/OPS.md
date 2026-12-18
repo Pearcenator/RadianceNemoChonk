@@ -414,6 +414,7 @@ Tensor-parallel all-reduce (exact and lossy `wht6`), all-gather, reduce-scatter 
 | `ar_hc_write` | `M`(range) `n` `hc` `world_size` `dtype` `wire`/opt | `y`:inout, `inj`, `h`:inout |
 | `ar_gather_hc_write` | `M`(range) `n` `hc` `top_k` `world_size` `dtype` `act`/opt `wire`/opt | `y_expert`, `expert_w`, `sorted_tok`, `shared`?, `shared_gate`?, `y`:inout, `inj`, `h`:inout |
 | `ar_ln_had_quant_i8` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
+| `ar_wres_write_read_rmsnorm` | `M`(range) `n` `streams` `max_forget`:f64 `eps`:f64 `world_size` `dtype` | `x`:inout, `u2`?, `w`w, `ret`w, `s`:inout, `r`w, `g`w → `y`, `r2`w?, `g2`w?, `y2`? (the exact all-reduce of the branch output x, in place, then `wres_write_read_rmsnorm` with u = the reduced x; `u2` replicated on every rank and added after the reduction; byte-identical to the pair) |
 | `gdn_gated_norm_had_quant_i8` | `M` `n` `head_dim` `group` `eps`:f64 `dtype` `zgrp`/opt `zblk`/opt | `x`, `z`, `w`w → `q`, `scale` |
 
 ## Vocabulary edges

@@ -541,6 +541,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     /* The head sums routed + shared itself (one stream, no wide write to do it). */
     NemoChonkMoe::Config mc = m.moe_cfg;
     mc.combine = true;
+    mc.reduce_shared = true;
     RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, m.moe_wire,
                                    Ml5Mtp::kPre));
     RAD_ARCH_TRY(m.mtp.declare_head(b));
@@ -591,8 +592,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.sdsa_cfg.fp8_kv = Sdsa::fp8_kv_default(g);
     if (s.n_moe || m.want_mtp)
         RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, &m.moe_cfg));
-    /* The routed and shared updates are summed in the wide write (§4.5), not in the MoE. */
+    /* The routed and shared updates are summed in the wide write (§4.5), not in the MoE, and the
+     * shared one over the ranks there too (WideWrite::red). */
     m.moe_cfg.combine = false;
+    m.moe_cfg.reduce_shared = false;
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
@@ -670,17 +673,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(lay.pre.declare(b, g, s.wr, pending, &lay.mix_read,
                                      bl.ffn == 'E' ? &lay.route_read : nullptr, nullptr));
+        /* The branches' all-reduces belong to the junction that writes them (WideWrite::red): one
+         * kernel with the write and the reads where a library serves it (two ranks). The MTP
+         * head's blocks keep their own. */
         const char* pre = nm.ckpt("layers.%d.attention", i);
         if (bl.mixer == 'M') {
+            lay.gdp.own_reduce = false;
             RAD_ARCH_TRY(lay.gdp.declare(b, nm, g, m.gdp_cfg, i, m.gdp_state, m.gdp_conv,
                                          m.gdp_wire, GdpQ::Src::from(nm, pre)));
         } else {
-            RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, m.sdsa_wire, pre, &m.sdsa_caches,
-                                          m.sdsa_cfg));
+            Sdsa::Config sc = m.sdsa_cfg;
+            sc.reduce_out = false;
+            RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, m.sdsa_wire, pre, &m.sdsa_caches, sc));
         }
         RAD_ARCH_TRY(lay.mix_write.declare(b, nm, g, s.wr, i, nm.f("blk.%d.attn_write", i),
                                            write_src(nm, i, "attention_connection"), m.y, 0,
                                            m.S));
+        lay.mix_write.red = m.y;
         pending = &lay.mix_write;
         if (!bl.ffn) continue;
         const int j = bl.ffn_at;
@@ -690,15 +699,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.mid.declare(b, g, s.wr, pending, &lay.ffn_read, nullptr, nullptr));
         rad_buf u2 = 0;
         if (bl.ffn == '-') {
+            lay.dense.mlp.reduce = false;
             RAD_ARCH_TRY(lay.dense.declare(b, nm, g, j, m.moe_shape, m.dense_wire,
                                            nm.ckpt("layers.%d", j)));
         } else {
+            /* The routed update arrives summed (its latent all-reduce); the shared one is the
+             * rank's partial until the junction. */
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, j, m.moe_shape, m.moe_cfg, m.moe_wire,
                                          nm.ckpt("layers.%d", j)));
             u2 = m.moe_wire.sout;
         }
         RAD_ARCH_TRY(lay.ffn_write.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
                                            write_src(nm, j, "ffn_connection"), m.y, u2, m.S));
+        lay.ffn_write.red = u2 ? u2 : m.y;
         pending = &lay.ffn_write;
     }
 

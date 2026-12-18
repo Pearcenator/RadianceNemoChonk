@@ -103,6 +103,8 @@ set(R4D_UNITS
   # NemoChonk-Nano's (mistrallarge5) elementwise ops: the clamped relu^2 between its expert GEMMs
   # and the wide residual's read and write ports.
   "r4d_nemochonk_elem_bf16|"
+  # Its two-rank exact all-reduce fused with the wide-residual junction behind it.
+  "r4d_ar_wres|"
   # The image generator: attention over a paged prefix plus the pass's own rows, the causal
   # head_dim-128 dense form and the 1152-wide decoder head; plus the sampler, adaptive norm,
   # implicit-GEMM convolution and pixel ops.

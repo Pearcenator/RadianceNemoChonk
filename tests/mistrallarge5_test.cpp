@@ -135,7 +135,7 @@ void iq8r_encs(RadBuilder& b) {
 
 int count_ops(const RadBuilder& b, const char* op) {
     int n = 0;
-    for (const RecOp& o : b.ops) n += o.op == op;
+    for (const RecOp& o : b.ops) n += o.op == op && o.resolved;   /* a refused probe is no op */
     return n;
 }
 int buf_named(const RadBuilder& b, const char* name) {
@@ -210,7 +210,8 @@ TEST(mistrallarge5_reads_the_release_schedule) {
  * write, the two shortcut blocks' with the route as a second port), one in front of each FFN (4)
  * and the readout's (1), so 10 junctions carry the 12 ports and 9 writes, and no separate read,
  * write or port norm is left. One hc_enter, and the two MoE writes take the shared expert's
- * output as `u2`. */
+ * output as `u2`. At two ranks the 9 writing junctions fold the all-reduce of their branch in
+ * (ar_wres_write_read_rmsnorm, WideWrite::red): the MoE's shared output is the reduced one. */
 TEST(mistrallarge5_declares_and_steps_lint_clean) {
     Chonk f;
     for (int world : { 1, 2, 4 })
@@ -222,7 +223,9 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             CHECK(mistrallarge5::models[rank]->g.w_bf16);
             CHECK_EQ(count_ops(b, "wres_read"), 0);
             CHECK_EQ(count_ops(b, "wres_write"), 0);
-            CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm"), 10);
+            const int n_arw = world == 2 ? 9 : 0;
+            CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm"), 10 - n_arw);
+            CHECK_EQ(count_ops(b, "ar_wres_write_read_rmsnorm"), n_arw);
             CHECK_EQ(count_ops(b, "hc_enter"), 1);
             const int s = buf_named(b, "wres"), b2 = buf_named(b, "mistrallarge5_moe.shared_out");
             const int br = buf_named(b, "branch"), rt = buf_named(b, "route_normed");
@@ -230,7 +233,7 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             CHECK_EQ(b.bufs[(size_t)s - 1].d.shape[1], (int64_t)3 * 3072);
             int u2 = 0, writes = 0, second = 0, stream_writes = 0;
             for (const RecOp& o : b.ops)
-                if (o.op == "wres_write_read_rmsnorm") {
+                if (o.op == "wres_write_read_rmsnorm" || o.op == "ar_wres_write_read_rmsnorm") {
                     for (rad_buf r : o.reads) {
                         u2 += r == (rad_buf)b2;
                         writes += r == (rad_buf)br;
@@ -249,24 +252,55 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             const int up = buf_named(b, "mistrallarge5_dense.up");
             REQUIRE(up != 0);
             CHECK_EQ(b.bufs[(size_t)up - 1].d.shape[1], (int64_t)12288 / world);
-            /* The all-reduces at world > 1, one per reducing op the real graph declares: the vocab
-             * embedding's (exact), each GDP mixer's out projection (Config own_reduce, on), each
-             * SDSA mixer's wo output (Sdsa::Config reduce_out, on), each shortcut MoE's latent
-             * sum (MoeQ, no_reduce 0) and its shared expert's output, and each dense FFN's
-             * output (both tensor-parallel). This cut has 1 + 4 + 1 + 2 * 2 + 2. */
+            /* The all-reduces at world > 1, one per reduction the real graph makes: the vocab
+             * embedding's (exact), each shortcut MoE's latent sum (MoeQ, no_reduce 0), and one per
+             * write junction's branch (WideWrite::red: each mixer's output, each dense FFN's,
+             * each MoE's shared expert's; tensor-parallel). This cut has 1 + 2 + (5 + 2 + 2); at
+             * two ranks the junctions' 9 are folded into ar_wres_write_read_rmsnorm. */
             mistrallarge5::Shape s9;
             REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
+            const int n_red = s9.n_gdp + s9.n_sdsa + s9.n_moe + s9.n_dense;
+            CHECK_EQ(n_red, 9);
             CHECK_EQ(count_ops(b, "all_reduce"),
-                     world > 1 ? 1 + s9.n_gdp + s9.n_sdsa + 2 * s9.n_moe + s9.n_dense : 0);
+                     world > 1 ? 1 + s9.n_moe + (world == 2 ? 0 : n_red) : 0);
             auto trunk = kit(b, { 1, 1 }, { 8 });
             auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, world);
             CHECK_PASSES(b, v);
             const auto issued = issued_ops(b, *v[0]);
             CHECK_EQ(count_issued(issued, "wres_read"), 0);
             CHECK_EQ(count_issued(issued, "wres_write"), 0);
-            CHECK_EQ(count_issued(issued, "wres_write_read_rmsnorm"), 10);
+            CHECK_EQ(count_issued(issued, "wres_write_read_rmsnorm"), 10 - n_arw);
+            CHECK_EQ(count_issued(issued, "ar_wres_write_read_rmsnorm"), n_arw);
             CHECK_EQ(count_issued(issued, "logits_gemm"), 1);
         }
+}
+
+/* Two ranks with no library serving the fused junction (ar_wres_write_read_rmsnorm refused): each
+ * write junction issues its branch's all_reduce, then the plain junction, in that order, and the
+ * blocks still hand their reductions over (none doubled). */
+TEST(mistrallarge5_junction_reduces_unfused) {
+    Chonk f;
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        native_encs(b);
+        b.refuse.insert("ar_wres_write_read_rmsnorm");
+        const RadBuildCtx ctx = build_ctx(rank, 2);
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_ops(b, "ar_wres_write_read_rmsnorm"), 0);
+        CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm"), 10);
+        mistrallarge5::Shape s9;
+        REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
+        CHECK_EQ(count_ops(b, "all_reduce"),
+                 1 + s9.n_moe + s9.n_gdp + s9.n_sdsa + s9.n_moe + s9.n_dense);
+        auto trunk = kit(b, { 1, 1 }, { 8 });
+        auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, 2);
+        CHECK_PASSES(b, v);
+        const auto issued = issued_ops(b, *v[0]);
+        int pairs = 0;
+        for (size_t k = 0; k + 1 < issued.size(); ++k)
+            pairs += issued[k] == "all_reduce" && issued[k + 1] == "wres_write_read_rmsnorm";
+        CHECK_EQ(pairs, 9);
+    }
 }
 
 /* The checkpoint side of the name map follows skeleton.md §7: the mixer's ports under its own
@@ -527,8 +561,10 @@ TEST(mistrallarge5_declares_and_steps_the_mtp_head) {
             CHECK_EQ(count_ops(b, "mqa_attn_sparse"), 2);
             CHECK_EQ(count_ops(b, "dsa_index_store"), 2);
             CHECK_EQ(count_ops(b, "logits_gemm"), 2);
-            /* The head reads no wide residual: the trunk's 10 junctions only. */
-            CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm"), 10);
+            /* The head reads no wide residual: the trunk's 10 junctions only (9 with the all-reduce
+             * folded in at two ranks). */
+            CHECK_EQ(count_ops(b, "wres_write_read_rmsnorm") +
+                         count_ops(b, "ar_wres_write_read_rmsnorm"), 10);
             const std::set<std::string> src = sources(b);
             for (const char* n : {
                      "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_linear.weight", "mtp_norm.weight",

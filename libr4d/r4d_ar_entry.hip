@@ -50,6 +50,24 @@ extern "C" int r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
+/* ar_wres_write_read_rmsnorm: the exact two-rank all-reduce of x, then wres_write_read_rmsnorm with
+ * u = the reduced x (docs/OPS.md). Operands are the junction's with x in u's place (0, inout);
+ * the kernel and its rules are r4d_ar_wres.hip's. */
+extern "C" int r4d_rad_ar_wres_write_read_rmsnorm(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 2) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+    if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    const int e = r4d_ar_wres_write_read_rmsnorm(
+        a, in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
+        in->slot16, in->max_numel, in->max_blocks, cfgv.nblocks, cfgv.drain, in->my_stage,
+        (long)(uintptr_t)s);
+    return e == 0 ? RAD_OK : e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE : RAD_E_DEVICE;
+}
+
 /* ------------------------------------------------------------------ six ranks
  * Six-rank entry points over rad_ar_entry.h's shared helpers. No link gate except the fused
  * writes' early release, as at three ranks. */

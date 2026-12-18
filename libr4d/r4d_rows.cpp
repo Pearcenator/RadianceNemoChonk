@@ -2099,6 +2099,12 @@ static const RadConstraint cArRmsNorm[] = {
     C_DIV("n", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 2),
     C_P2P,
 };
+/* ar_wres_write_read_rmsnorm: the junction's bounds (cWresWrn), the message whole 16-byte words. */
+static const RadConstraint cArWresWrn[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_LE("n", 8192), C_GE("streams", 1), C_LE("streams", 8),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 2),
+    C_P2P,
+};
 /* The rotated int8 twins: `n DIV 128`, since a rotation block cannot straddle the end of a row
  * (which also gives the all-reduce's 16B words). */
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
@@ -5592,6 +5598,12 @@ ROW_DEV("ar_rmsnorm_bf16", "ar_rmsnorm", "norm",
     "bf16 in and out; the reduced sum rounded to bf16 as the standalone exact all-reduce stores it, the residual add rounded and stored as `add` does, and the norm taken of the stored row at rmsnorm_bf16's width -- byte-identical to all_reduce + add + rmsnorm",
     R4D_PRIO_ONLY, cArRmsNorm, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm, nullptr, r4d_fuse_ar_rmsnorm),
 
+ROW_DEV("ar_wres_write_read_rmsnorm_bf16", "ar_wres_write_read_rmsnorm", "norm",
+    "the two-rank exact all-reduce of a branch output and NemoChonk-Nano's wide-residual junction that always follows it, in one kernel: a block pushes its rows, hands off once, reduces them into x and runs the junction's row body over them",
+    "exactly 2 ranks; the exact wire only; n a multiple of 8 (at most 8192) and x unpitched, because x is the message and a block pushes its rows as 16B words; a block owns whole ROWS, so the block count is clamped to M; streams 1..8; u2, the second port and its operands optional as in wres_write_read_rmsnorm",
+    "bf16 in and out; x the standalone exact all-reduce's bytes, then the streams and every port's output wres_write_read_rmsnorm_bf16's over that x (the same row body, r4d_wres_wrn.h) -- byte-identical to all_reduce + wres_write_read_rmsnorm",
+    R4D_PRIO_ONLY, cArWresWrn, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_wres_write_read_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_wres_write_read_rmsnorm, nullptr, r4d_fuse_ar_wres_write_read_rmsnorm),
+
 ROW_DEV("ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g", "quant",
     "the two-rank all-reduce and the residual add, RMS norm, 128-wide Hadamard and per-(row, 128) int8 quantisation that always follow it, in one kernel; the all-reduce's output is never read back",
     "exactly 2 ranks; n a multiple of 128 (a rotation block cannot straddle a row) and x unpitched; group 128; a block owns whole ROWS, so the block count is clamped to M; either wire, chosen by `wire` -- the rotated 6-bit payload pads a row's partial last 512-element chunk; residual and out_bf16 may be null",
@@ -6567,6 +6579,8 @@ extern "C" int rad_kernel_chain(int i) {
         /* ...and its sparse-attention layers' query quantiser and attention (the indexer's
          * score, select and store stay out: ERNIE 5.5 issues them too) */
         "dsa_quant_pow2_e4m3", "mqa_attn_sparse_h256_bf16",
+        /* ...and the two-rank all-reduce fused with the junction behind it */
+        "ar_wres_write_read_rmsnorm_bf16",
 };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;

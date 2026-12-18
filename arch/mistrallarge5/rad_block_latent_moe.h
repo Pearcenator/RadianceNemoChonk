@@ -266,6 +266,9 @@ struct NemoChonkMoe {
         /* Add the shared expert into `out` (bf16). Off: `out` is the routed update and `sout` the
          * shared one, for a wide-residual write that sums them in f32 (§4.5). */
         bool    combine = true;
+        /* All-reduce the shared expert's `sout` here (tensor-parallel). Off, with combine off:
+         * the caller's junction sums it (a fused residual write). */
+        bool    reduce_shared = true;
         /* Round the routed experts' clamp to bf16 before squaring (the reference, §3); off squares
          * in f32 like the shared expert. A parity knob. */
         bool    routed_round = true;
@@ -504,6 +507,8 @@ struct NemoChonkMoe {
                                  w.out));
 
         /* ---- the shared expert over ffn_in (§4.4), and the combine (§4.5). */
+        if (!cfg.reduce_shared && cfg.combine) return RAD_E_INVAL;   /* the add needs the sum */
+        shared.reduce = cfg.reduce_shared;
         RAD_ARCH_TRY(shared.declare(b, nm, g, l, nm.f("blk.%d.ffn_up_shexp", l),
                                     nm.f("blk.%d.ffn_down_shexp", l),
                                     nm.ckpt("%s.shared_experts.w1.weight", pre),

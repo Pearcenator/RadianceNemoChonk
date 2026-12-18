@@ -17,9 +17,12 @@
  * A port's norm reads the read's bf16-rounded output, as in the reference (the read rounds once,
  * then the norm reads it). On the bf16 trunk a junction -- the write closing one block and the
  * reads opening the next -- is one fused op (WideJunction); on an int8 trunk the norms are
- * NormQuant ops, which also write the codes the next linear reads. Every rank holds the whole stream and runs the ports redundantly: the branch
- * outputs a port writes are already summed over the ranks by the block that made them, so the
- * streams stay identical across ranks with no collective here.
+ * NormQuant ops, which also write the codes the next linear reads. Every rank holds the whole
+ * stream and runs the ports redundantly. The branch outputs a write takes are summed over the ranks
+ * before it, so the streams stay identical across ranks: by the block that made them, or, where
+ * the write names the branch it must sum (WideWrite::red), by the junction, as one fused kernel
+ * with the write and the reads where a device library serves ar_wres_write_read_rmsnorm (two
+ * ranks), else as an all_reduce in front.
  *
  * Who reads where (skeleton.md §3.5): a mixer reads through `attention_connection.reader` and
  * `attention_norm` and writes through `attention_connection.writer`; a dense FFN or the shortcut
@@ -144,6 +147,9 @@ struct WideWrite {
     rad_weight wl = 0, rl = 0;
     rad_op     op = 0;
     rad_buf    S = 0, u = 0, u2 = 0;
+    /* `u` or `u2` when it is still this rank's partial and the junction sums it over the ranks
+     * (the producing block's reduction off); 0 when both are already summed. Set after declare. */
+    rad_buf    red = 0;
 
     /* `u2` 0 for a plain branch; the shortcut MoE passes its shared expert's output there. */
     int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c, int layer,
@@ -236,7 +242,11 @@ struct WideJunction {
     const WideWrite*   w = nullptr;
     const WideRead*    r[2] = {};
     const WideReadout* ro = nullptr;
-    rad_op op = 0;   /* the fused form, or 0 */
+    rad_op op = 0;       /* the fused form, or 0 */
+    rad_op op_red = 0;   /* the all_reduce of the write's `red` in front, or 0 */
+    rad_op op_arw = 0;   /* ar_wres_write_read_rmsnorm: the reduction and the fused form at once */
+    rad_buf red = 0, red2 = 0;   /* the summed branch, and the write's other one (or 0) */
+    int64_t n_embd = 0;
 
     /* `rd1` with `rd0` only; `out` (the readout) alone. Declared where step() issues it. */
     int declare(RadBuilder* b, const Geom& g, const WideResid::Config& c, WideWrite* wr,
@@ -246,9 +256,17 @@ struct WideJunction {
         r[1] = rd1;
         ro = out;
         if ((rd0 != nullptr) == (out != nullptr) || (rd1 && !rd0)) return RAD_E_INVAL;
+        n_embd = g.n_embd;
+        red = wr && g.world > 1 ? wr->red : 0;
+        if (red && red != wr->u && red != wr->u2) return RAD_E_INVAL;
+        red2 = !red ? 0 : red == wr->u ? wr->u2 : wr->u;
         const bool fuse = (!rd0 || rd0->fusable(g)) && (!rd1 || rd1->fusable(g)) &&
                           (!out || g.wadd == 0.0f);
         if (!fuse) {
+            if (red) {
+                op_red = decl_all_reduce(b, g, red);
+                if (!op_red) return RAD_E_INVAL;
+            }
             if (wr) RAD_ARCH_TRY(wr->declare_ops(b, g));
             if (rd0) RAD_ARCH_TRY(rd0->declare_ops(b, g));
             if (rd1) RAD_ARCH_TRY(rd1->declare_ops(b, g));
@@ -265,6 +283,28 @@ struct WideJunction {
         if (rd0) { ws.push_back(rd0->logit); ws.push_back(rd0->gain); }
         else     { ws.push_back(out->logit); ws.push_back(out->gain); }
         if (rd1) { ws.push_back(rd1->logit); ws.push_back(rd1->gain); }
+        /* The reduction folded in, where a device library serves it (two ranks): x = the summed
+         * branch in u's place, the other branch (replicated) in u2's. */
+        if (red && g.world == 2 && rad_op_declared(b, "ar_wres_write_read_rmsnorm")) {
+            std::vector<RadParam> pa = ps;
+            pa.push_back(RAD_INT("world_size", g.world));
+            op_arw = rad_decl_op_optional(b, "ar_wres_write_read_rmsnorm", pa.data(),
+                                          (int)pa.size(), ws.data(), (int)ws.size());
+            if (op_arw) {
+                std::vector<rad_buf> in = { red }, outs = { red, S };
+                if (red2) in.push_back(red2);
+                in.push_back(S);
+                outs.push_back(rd0 ? rd0->y() : out->out);
+                if (rd1) outs.push_back(rd1->y());
+                rad_op_reads(b, op_arw, in.data(), (int)in.size());
+                rad_op_writes(b, op_arw, outs.data(), (int)outs.size());
+                return RAD_OK;
+            }
+        }
+        if (red) {
+            op_red = decl_all_reduce(b, g, red);
+            if (!op_red) return RAD_E_INVAL;
+        }
         op = rad_decl_op(b, "wres_write_read_rmsnorm", ps.data(), (int)ps.size(), ws.data(),
                          (int)ws.size());
         std::vector<rad_buf> in, outs;
@@ -279,6 +319,17 @@ struct WideJunction {
         return RAD_OK;
     }
     void step(RadCtx* c, int64_t T) const {
+        if (op_arw) {
+            const rad_buf S = r[0] ? r[0]->S : ro->S;
+            const rad_buf y0 = r[0] ? r[0]->y() : ro->out;
+            RAD_ISSUE_N(c, op_arw, T, brows(red, T), red2 ? brows(red2, T) : RAD_NONE,
+                        RAD_W(w->wl), RAD_W(w->rl), brows(S, T),
+                        RAD_W(r[0] ? r[0]->logit : ro->logit), RAD_W(r[0] ? r[0]->gain : ro->gain),
+                        brows(y0, T), r[1] ? RAD_W(r[1]->logit) : RAD_NONE,
+                        r[1] ? RAD_W(r[1]->gain) : RAD_NONE, r[1] ? brows(r[1]->y(), T) : RAD_NONE);
+            return;
+        }
+        if (op_red) RAD_ISSUE_N(c, op_red, T * n_embd, brows(red, T), RAD_NONE);
         if (!op) {
             if (w) w->step(c, T);
             if (r[0]) r[0]->step(c, T);

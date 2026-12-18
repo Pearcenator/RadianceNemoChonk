@@ -1027,6 +1027,42 @@ extern "C" int RAD_FUSE_FN(fuse_ar_rmsnorm)(const RadParam* p, int n_p, uint64_t
 }
 
 /* ==========================================================================================
+ * ar_wres_write_read_rmsnorm -- the exact two-rank all-reduce and NemoChonk-Nano's wide-residual
+ * junction. (kernel: libr4d/r4d_ar_wres.hip; shim: r4d_ar_entry.hip)
+ *
+ * Operands: [0] x (inout)  [1] u2?  [2] w  [3] ret  [4] s (inout)  [5] r  [6] g  [7] y
+ *           [8] r2?  [9] g2?  [10] y2?
+ *
+ * `all_reduce` of x in place on the exact wire, then `wres_write_read_rmsnorm` with u = the reduced
+ * x and every other operand its own: mistrallarge5 issues exactly these two today.
+ */
+extern "C" int RAD_FUSE_FN(fuse_ar_wres_write_read_rmsnorm)(const RadParam* p, int n_p,
+                                                            uint64_t present, int step,
+                                                            RadFuseStep* out) {
+    (void)present;
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    const int64_t world = pi(p, n_p, "world_size");
+    if (M <= 0 || n <= 0 || world <= 0) return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: {
+        Step st(out, "all_reduce");
+        st.mirror(p, n_p, "world_size").pint("numel", (long long)(M * n))
+          .mirror(p, n_p, "dtype").pint("exact", 1);
+        return st.wire({ 0, RAD_FUSE_NONE });       /* x (inout), y */
+    }
+    case 1: {
+        Step st(out, "wres_write_read_rmsnorm");
+        st.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "streams")
+          .mirror_opt(p, n_p, "max_forget").mirror(p, n_p, "eps").mirror(p, n_p, "dtype");
+        return st.wire({ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 });   /* u = x, the rest its own */
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+
+/* ==========================================================================================
  * DeepSeek-V4.1's chains (kernels: libr4d/r4d_ds41_elem.hip, "fused chains").
  *
  * rmsnorm_rope_roundtrip  [0] x  [1] w  [2] y  [3] cos_sin  [4] positions
