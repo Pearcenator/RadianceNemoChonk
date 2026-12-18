@@ -722,8 +722,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("output.weight")));
     m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    m.head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB,
-                    RAD_SHARD_ROW, grp_model());
+    /* bf16 as the release stores it, or the int8 grid (a bf16 scale per row per 128 of K) where a
+     * recipe quantised it (nemochonk-nano-iq8r-head.recipe): logits_gemm reads either, and the MTP
+     * draft reads this same head (declare_mtp), so both use one encoding. */
+    m.head = decl_w(b, nm.f("output.weight"),
+                    weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                    { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     if (!m.token || !m.head) return RAD_E_INVAL;
     m.embed = rw(b,
                  RAD_OP(b, "embed_lookup",
