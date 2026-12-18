@@ -122,9 +122,16 @@ struct Timer {
     hipEvent_t a, b;
     Timer() { hipcheck(hipEventCreate(&a)); hipcheck(hipEventCreate(&b)); }
     ~Timer() { (void)hipEventDestroy(a); (void)hipEventDestroy(b); }
+    /* 30 ms of device time at the launch first: from idle the card's clocks are down, and a
+     * burst of a few short launches is timed at them (see gdp_device_test's time_ms). */
     template <class F> double us(F&& f, int iters) {
-        f();
-        hipcheck(hipDeviceSynchronize());
+        hipcheck(hipEventRecord(a, nullptr));
+        for (float wms = 0.0f; wms < 30.0f;) {
+            for (int i = 0; i < 8; ++i) f();
+            hipcheck(hipEventRecord(b, nullptr));
+            hipcheck(hipEventSynchronize(b));
+            hipcheck(hipEventElapsedTime(&wms, a, b));
+        }
         hipcheck(hipEventRecord(a, nullptr));
         for (int i = 0; i < iters; ++i) f();
         hipcheck(hipEventRecord(b, nullptr));

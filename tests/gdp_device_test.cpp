@@ -727,11 +727,22 @@ void check_mixer_ops(const KernelPlugin& r4d, const KernelPlugin& ref, int H, in
 
 /* ================================================================== timing */
 
+/* The clocks first: after some 30 ms idle (a case's host setup is that long) the card drops its
+ * clocks, and a launch of a few microseconds stays at the low ones for a burst of 20, which
+ * doubled the latency-bound verify rows' times at random (13 -> 28 us, gdp_update at any head
+ * count). So the launch runs for kWarmMs of device time before the timed window, as
+ * r4d_selftest's st_warm_clock does. */
+constexpr float kWarmMs = 30.0f;
 float time_ms(const std::function<void()>& f, int iters) {
     hipEvent_t a, b;
     hipcheck(hipEventCreate(&a)); hipcheck(hipEventCreate(&b));
-    f();
-    hipcheck(hipDeviceSynchronize(), "warm");
+    hipcheck(hipEventRecord(a, nullptr));
+    for (float wms = 0.0f; wms < kWarmMs;) {
+        for (int i = 0; i < 16; ++i) f();
+        hipcheck(hipEventRecord(b, nullptr));
+        hipcheck(hipEventSynchronize(b));
+        hipcheck(hipEventElapsedTime(&wms, a, b));
+    }
     hipcheck(hipEventRecord(a, nullptr));
     for (int i = 0; i < iters; ++i) f();
     hipcheck(hipEventRecord(b, nullptr));
@@ -743,7 +754,7 @@ float time_ms(const std::function<void()>& f, int iters) {
 }
 
 void perf(const KernelPlugin& r4d) {
-    std::printf("\ntiming (us a launch, mean of 20 after one warm-up):\n");
+    std::printf("\ntiming (us a launch, mean of 20 after 30 ms of warm launches):\n");
     const RadKernelInfo* ck = r4d.row("gdp_chunk_k128_c64_bf16");
     const RadKernelInfo* uk = r4d.row("gdp_update_k128_bf16");
     /* 24 heads at TP1, 12 at TP2, 8 at TP3, 6 at TP4; 40 a wider model. */

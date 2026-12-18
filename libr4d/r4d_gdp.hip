@@ -196,8 +196,13 @@ __global__ __launch_bounds__(UTHR) void r4d_gdp_update_kernel(GdpArgs g) {
       const float4 x = warm ? *(const float4*)(sp_read + 4 * (part + 4 * m)) : make_float4(0.f, 0.f, 0.f, 0.f);
       S[4 * m] = x.x; S[4 * m + 1] = x.y; S[4 * m + 2] = x.z; S[4 * m + 3] = x.w;
     }
+    // Replay num_accepted records, never more than the group recorded or the block holds: libref
+    // refuses a count below num_accepted (RAD_E_SHAPE), a check the host cannot make on device
+    // memory, so a stale or torn count here bounds the reads rather than walking past the records
+    // (a NaN count replays none; fminf caps it before the int conversion).
     int nrep = 0;
-    if (warm && blk && blk[sl] > 0.f) nrep = na < g.tmax ? na : g.tmax;
+    const float cnt = warm && blk ? blk[sl] : 0.f;
+    if (cnt > 0.f) nrep = min(na, min((int)fminf(cnt, (float)g.tmax), g.tmax));
     for (int r = 0; r < nrep; ++r) {
       const float* rec = blk + RAD_GDP_ANCHOR_REC0 + (long)r * g.fstr;
       const float* grp = rec + sl * g.gstr;
