@@ -734,6 +734,22 @@ struct GateQuant {
      * squaring (`relu2_clamped`'s `round`), the routed-expert reference (ML5/moe.py:195-199).
      * Off: f32 throughout and one rounding, the dense/shared-expert kernel (ML5/mlp.py:17-35). */
     bool   relu2_round = false;
+    /* The ungated clamped pair only (relu2_clamped and its quant_act_fp8), set by set_live after
+     * declare: the device row count at element `live_at` of `live`; both ops leave the rows at and
+     * past it unwritten. A routed arm's sorted rows end at its experts' last offset, and its down
+     * GEMM reads no row past that (it zero-fills them itself), so under expert parallelism three
+     * quarters of a prefill chunk's rows at tp 4 are neither computed nor quantised. */
+    rad_buf live = 0;
+    int64_t live_at = 0;
+    bool    q_plain = false;                      /* op_q is quant_act_fp8 */
+    void set_live(RadBuilder* b, rad_buf buf, int64_t at) {
+        if (!ungated || !relu2_unary || !op) return;
+        if (op_q && !q_plain) return;             /* only quant_act_fp8 takes the operand */
+        live = buf;
+        live_at = at;
+        rad_op_reads(b, op, &live, 1);
+        if (op_q) rad_op_reads(b, op_q, &live, 1);
+    }
 
     /* Set before declare: the product in bf16 alone, as for bf16 linears, for a consumer that
      * quantises its input itself (an int8 linear's op_q). */
@@ -849,6 +865,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                                   : "quant_act_fp8";
         op_q = decl_quant_act_ex(b, qn, rows, n, a.cg(), g.dtype,
                                  a.ue8m0 && !rot && !a.q8_fed, a.x, a.cq(), a.cs());
+        q_plain = !rot && !a.q8_fed;
         return op_q ? RAD_OK : RAD_E_INVAL;
     }
     if (clipped) {
@@ -981,12 +998,19 @@ inline void GateQuant::step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0,
                                int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     if (ungated) {
-        if (relu2_unary)
+        if (relu2_unary && live)
+            RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n), brow_slice(a.x, r0, rows, n),
+                        brow_slice(live, live_at, 1, 1));
+        else if (relu2_unary)
             RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n), brow_slice(a.x, r0, rows, n));
         else
             RAD_ISSUE_N(c, op, rows, brow_slice(gate_up, r0, rows, n),
                         brow_slice(gate_up, r0, rows, n), brow_slice(a.x, r0, rows, n));
-        if (op_q)
+        if (op_q && live)
+            RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, n),
+                        brow_slice(a.cq(), r0, rows, n),
+                        brow_slice(a.cs(), r0, rows, n / a.cg()), brow_slice(live, live_at, 1, 1));
+        else if (op_q)
             RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, n),
                         brow_slice(a.cq(), r0, rows, n),
                         brow_slice(a.cs(), r0, rows, n / a.cg()));

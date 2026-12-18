@@ -603,6 +603,16 @@ extern "C" int RAD_SHAPES_FN(shape_unary)(const RadParam* p, int n_p, int operan
     RAD_SHAPE_PICK(l);
 }
 
+/* relu2_clamped: x, y and the optional `live` row count, not passed. */
+extern "C" int RAD_SHAPES_FN(shape_relu2_clamped)(const RadParam* p, int n_p, int operand,
+                                                   RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, n), opd_none() };
+    RAD_SHAPE_PICK(l);
+}
+
 extern "C" int RAD_SHAPES_FN(shape_vq_euclidean)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), bins = pi(p, n_p, "bins");
     if (M <= 0 || n <= 0 || bins <= 0) return RAD_E_UNSUPPORTED;
@@ -2146,6 +2156,20 @@ extern "C" int RAD_SHAPES_FN(shape_quant_act_fp8)(const RadParam* p, int n_p, in
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
     };
     RAD_SHAPE_PICK(l);
+}
+
+/* quant_act_fp8 itself, whose schema adds the optional `live` row count (not passed here); the
+ * three-operand list above serves the rotated twin. */
+extern "C" int RAD_SHAPES_FN(shape_quant_act_fp8_op)(const RadParam* p, int n_p, int operand,
+                                                      RadOpdDesc* out) {
+    if (operand == 3) {
+        RadOpdDesc probe{};
+        const int rc = RAD_SHAPES_FN(shape_quant_act_fp8)(p, n_p, 0, &probe);
+        if (rc != RAD_OK) return rc;
+        *out = opd_none();
+        return RAD_OK;
+    }
+    return RAD_SHAPES_FN(shape_quant_act_fp8)(p, n_p, operand, out);
 }
 
 /* The QSA work list. `M` is the token count and `work` the block bound: two different extents,

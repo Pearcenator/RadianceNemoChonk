@@ -945,7 +945,11 @@ SHAPE_FN(point_fourier) {
 }
 
 DEF_UNARY(relu)
-DEF_UNARY(relu2_clamped)
+SHAPE_FN(relu2_clamped) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n");
+    return Opd().t(D, { M, n }).t(D, { M, n }).skip().finish("relu2_clamped", operand, out);   /* live */
+}
 
 SHAPE_FN(clamp) {
     const uint32_t D = act_dt(p, n_p);
@@ -1351,7 +1355,13 @@ SHAPE_FN(quant_act_i8) {
 
 SHAPE_FN(quant_act_i8g) { return quant_act_g_shape(p, n_p, operand, "quant_act_i8g", (uint32_t)RAD_I8, out); }
 
-SHAPE_FN(quant_act_fp8) { return quant_act_g_shape(p, n_p, operand, "quant_act_fp8", (uint32_t)RAD_F8E4M3, out); }
+SHAPE_FN(quant_act_fp8) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
+    /* `live` not passed: every row */
+    return Opd().t(D, { M, n }).t((uint32_t)RAD_F8E4M3, { M, n }).f32({ M, ng }).skip()
+        .finish("quant_act_fp8", operand, out);
+}
 
 SHAPE_FN(quant_cols_fp8) {
     const uint32_t D = act_dt(p, n_p);

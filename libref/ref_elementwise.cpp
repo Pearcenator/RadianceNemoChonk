@@ -960,11 +960,12 @@ int ref_point_fourier(const RadArgs* a, RadStream) {
 /* Row-wise unary [M, n] -> [M, n], each operand at its own row pitch. */
 template <class Fn>
 static int row_unary(const RadArgs* a, const RadTensor* X, const RadTensor* Y, int64_t mult,
-                     Fn&& fn) {
+                     Fn&& fn, int live_at = -1) {
     const int64_t n = p_int(a, "n", numel(Y));
     if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(Y, n);
+    int64_t rows = rows_of(Y, n);
     if (rows <= 0 || numel(X) < rows * n) return RAD_E_SHAPE;
+    if (live_at >= 0) rows = live_rows(a, live_at, rows);
 
     REF_PAR_FOR(rows * n * mult)
     for (int64_t r = 0; r < rows; ++r) {
@@ -1005,7 +1006,7 @@ int ref_relu2_clamped(const RadArgs* a, RadStream) {
         if (rnd) t = round_dt(ydt, t);
         if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
         return t * t;
-    });
+    }, 2);
 }
 
 /* y = min(max(x, lo), hi), the bounds being one-element weights (Gemma 4's audio tower). */

@@ -22416,9 +22416,10 @@ static void hc_decode_forms(const Plugin& pl, int64_t M, bool i8, int other = 1)
 }
 
 static void quant_act_fp8_check(const Plugin& pl, const char* row_name, int64_t M, int64_t n,
-                                 int64_t group, bool ue8m0, bool chain) {
-    const std::string hdr = fmt("%s M=%lld n=%lld g=%lld ue8m0=%d chain=%d", row_name,
-                                (long long)M, (long long)n, (long long)group, (int)ue8m0, (int)chain);
+                                 int64_t group, bool ue8m0, bool chain, int32_t live = -1) {
+    const std::string hdr = fmt("%s M=%lld n=%lld g=%lld ue8m0=%d chain=%d%s", row_name,
+                                (long long)M, (long long)n, (long long)group, (int)ue8m0, (int)chain,
+                                live >= 0 ? fmt(" live=%d", live).c_str() : "");
     const RadKernelInfo* r = find(pl, row_name);
     if (!r || !g_plugin) { ok(hdr.c_str(), false, "row or plugin path absent"); return; }
     const RadKernelInfo* oracle = find_libref_row("quant_act_fp8");
@@ -22444,22 +22445,29 @@ static void quant_act_fp8_check(const Plugin& pl, const char* row_name, int64_t 
 
     std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("group", group), PS("dtype", "bf16"),
         PI("ue8m0", ue8m0 ? 1 : 0) };
+    /* `live`: the rows at and past it keep the 0xa5 fill on both sides, which the comparison
+     * below then checks too. */
+    int32_t hlive = live;
     std::vector<RadTensor> ht = { T(hx, RAD_BF16, { M, n }),
         T(want_q_b.data() + 128, RAD_F8E4M3, { M, n }),
-        T(want_s_b.data() + 128, RAD_F32, { M, ngrp }) };
+        T(want_s_b.data() + 128, RAD_F32, { M, ngrp }), T(&hlive, RAD_I32, { 1 }) };
     ht[0].stride[0] = xp; ht[1].stride[0] = qp; ht[2].stride[0] = sp;
     RadArgs ha{};
-    ha.t = ht.data(); ha.n_t = 3; ha.p = ps.data(); ha.n_p = (int)ps.size(); ha.world_size = 1;
+    ha.t = ht.data(); ha.n_t = live >= 0 ? 4 : 3; ha.p = ps.data(); ha.n_p = (int)ps.size();
+    ha.world_size = 1;
     const int orc = oracle->launch(&ha, nullptr);
     if (orc != RAD_OK) { ok(hdr.c_str(), false, fmt("oracle rc=%d", orc)); return; }
 
     std::vector<RadParam> dps = ps;
     if (chain) dps.push_back(PI("chain", 1));
+    void* d_live = dput(std::vector<int32_t>{ live });
     std::vector<RadTensor> dt = { T((char*)d_x + 128, RAD_BF16, { M, n }),
-        T((char*)d_q + 128, RAD_F8E4M3, { M, n }), T((char*)d_s + 128, RAD_F32, { M, ngrp }) };
+        T((char*)d_q + 128, RAD_F8E4M3, { M, n }), T((char*)d_s + 128, RAD_F32, { M, ngrp }),
+        T(d_live, RAD_I32, { 1 }) };
     dt[0].stride[0] = xp; dt[1].stride[0] = qp; dt[2].stride[0] = sp;
     RadArgs da{};
-    da.t = dt.data(); da.n_t = 3; da.p = dps.data(); da.n_p = (int)dps.size(); da.world_size = 1;
+    da.t = dt.data(); da.n_t = live >= 0 ? 4 : 3; da.p = dps.data(); da.n_p = (int)dps.size();
+    da.world_size = 1;
     const int drc = r->launch(&da, nullptr);
     const int hrc = st_stream_sync(nullptr);
     if (drc != RAD_OK || hrc != hipSuccess) {
@@ -22724,10 +22732,12 @@ inline void fill(std::vector<uint16_t>& v, int64_t rows, int64_t n, int64_t ld, 
 }  /* namespace nc_elem */
 
 static void relu2_clamped_check(const Plugin& pl, int64_t M, int64_t n, int round, double limit,
-                                int64_t pad, int iters = 0, bool chain = false) {
-    const std::string nm = fmt("relu2_clamped_bf16 M=%lld n=%lld round=%d limit=%g pad=%lld%s",
+                                int64_t pad, int iters = 0, bool chain = false,
+                                int32_t live = -1) {
+    const std::string nm = fmt("relu2_clamped_bf16 M=%lld n=%lld round=%d limit=%g pad=%lld%s%s",
                                (long long)M, (long long)n, round, limit, (long long)pad,
-                               chain ? " chained" : "");
+                               chain ? " chained" : "",
+                               live >= 0 ? fmt(" live=%d", live).c_str() : "");
     const RadKernelInfo* r = find(pl, "relu2_clamped_bf16");
     const RadKernelInfo* oracle = find_libref_row("relu2_clamped");
     if (!r || !oracle) { ok(nm.c_str(), false, "row or libref absent"); return; }
@@ -22736,20 +22746,27 @@ static void relu2_clamped_check(const Plugin& pl, int64_t M, int64_t n, int roun
     nc_elem::fill(x, M, n, xld, 0x5eed0000u + (uint64_t)(M * 131 + n), 12.0f, true);
     std::vector<RadParam> ps = { PI("M", M), PI("n", n), PF("limit", limit), PS("dtype", "bf16") };
     if (round) ps.push_back(PI("round", 1));
-    std::vector<RadTensor> ht = { T(x.data(), RAD_BF16, { M, n }), T(want.data(), RAD_BF16, { M, n }) };
+    /* `live`: rows at and past it stay as they were (the sentinel), on both sides. */
+    int32_t hlive = live;
+    std::vector<RadTensor> ht = { T(x.data(), RAD_BF16, { M, n }), T(want.data(), RAD_BF16, { M, n }),
+                                  T(&hlive, RAD_I32, { 1 }) };
     ht[0].stride[0] = xld; ht[1].stride[0] = yld;
     RadArgs ha{};
-    ha.t = ht.data(); ha.n_t = 2; ha.p = ps.data(); ha.n_p = (int)ps.size(); ha.world_size = 1;
+    ha.t = ht.data(); ha.n_t = live >= 0 ? 3 : 2; ha.p = ps.data(); ha.n_p = (int)ps.size();
+    ha.world_size = 1;
     if (oracle->launch(&ha, nullptr) != RAD_OK) { ok(nm.c_str(), false, "oracle refused"); return; }
     /* `chain` 1 as the engine resolves a chainable row: the chained kernel, whose wait and done
      * return at once without the engine's record, so this checks its arithmetic. */
     if (chain) ps.push_back(PI("chain", 1));
     void* dx = dput(x);
     void* dy = dput(std::vector<uint16_t>((size_t)(M * yld), 0x1234));
-    std::vector<RadTensor> dt = { T(dx, RAD_BF16, { M, n }), T(dy, RAD_BF16, { M, n }) };
+    void* dl = dput(std::vector<int32_t>{ live });
+    std::vector<RadTensor> dt = { T(dx, RAD_BF16, { M, n }), T(dy, RAD_BF16, { M, n }),
+                                  T(dl, RAD_I32, { 1 }) };
     dt[0].stride[0] = xld; dt[1].stride[0] = yld;
     RadArgs da{};
-    da.t = dt.data(); da.n_t = 2; da.p = ps.data(); da.n_p = (int)ps.size(); da.world_size = 1;
+    da.t = dt.data(); da.n_t = live >= 0 ? 3 : 2; da.p = ps.data(); da.n_p = (int)ps.size();
+    da.world_size = 1;
     const int rc = r->launch(&da, nullptr);
     if (st_stream_sync(nullptr) != hipSuccess || rc != RAD_OK) {
         ok(nm.c_str(), false, fmt("launch rc=%d", rc));
@@ -40371,6 +40388,10 @@ static void device_phase(const Plugin& pl) {
                     for (bool ue : { false, true })
                         for (bool ch : { false, true })
                             quant_act_fp8_check(pl, "quant_act_fp8_g32", m, n, 32, ue, ch);
+            /* a routed arm's live count: the rows past it are left as they were */
+            for (int32_t lv : { 0, 5, 33 })
+                for (bool ch : { false, true })
+                    quant_act_fp8_check(pl, "quant_act_fp8_g32", 33, 4096, 32, true, ch, lv);
         }
         if (sel("sample_chain_f32")) {
             if (const RadKernelInfo* r = require_row(pl, "sample_chain_f32")) {
@@ -41473,6 +41494,10 @@ static void device_phase(const Plugin& pl) {
         relu2_clamped_check(pl, 70000, 8, 1, 16.0, 0);             /* past 65535 rows */
         /* The chained form a decode or verify step takes (and a ragged one). */
         relu2_clamped_check(pl, 1, 3072, 1, 16.0, 0, 0, true);     /* TP2's shared expert */
+        /* a routed arm's live count: rows past it untouched, plain and chained */
+        relu2_clamped_check(pl, 40, 4096, 1, 16.0, 8, 0, false, 13);
+        relu2_clamped_check(pl, 40, 4096, 1, 16.0, 0, 0, true, 0);
+        relu2_clamped_check(pl, 40, 4096, 1, 16.0, 0, 0, false, 40);
         relu2_clamped_check(pl, 40, 4096, 1, 16.0, 8, 0, true);    /* a verify's routed slots */
         relu2_clamped_check(pl, 7, 645, 1, 16.0, 3, 0, true);
         /* The routed chain over this row, the MXFP4 GEMMs and the MXFP8 quantiser, against libref's

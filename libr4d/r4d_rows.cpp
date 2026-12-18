@@ -5204,7 +5204,7 @@ ROW_DEV_NOTUNE("relu2_clamped_bf16", "relu2_clamped", "elem",
     "Mistral's clamped_relu2: max(limit tanh(x / limit), 0)^2, with `round` the clamp rounded to bf16 before the square (NemoChonk's routed experts), else one rounding (its shared expert and dense FFN)",
     "any M and n, each operand at its own row pitch; eight columns a thread at 16-byte pitches and bases, else one; a flat grid-stride launch, so a routed step's 10 x tokens rows need no second form",
     "bf16 in and out, f32 arithmetic (device tanhf: within one bf16 ulp of libref's)",
-    R4D_PRIO_ONLY, cRelu2Clamped, r4d_rad_relu2_clamped, nullptr, nullptr, nullptr, r4d_shape_unary),
+    R4D_PRIO_ONLY, cRelu2Clamped, r4d_rad_relu2_clamped, nullptr, nullptr, nullptr, r4d_shape_relu2_clamped),
 
 ROW_DEV_NOTUNE("wres_read_bf16", "wres_read", "norm",
     "NemoChonk's wide-residual read port: y = sum_k round(sigmoid(r_k)) s_k over the packed streams, f32 sum in stream order, one rounding",
@@ -5329,13 +5329,13 @@ ROW_DEV_NOTUNE("quant_act_fp8", "quant_act_fp8", "quant",
     "per-(row, 128-column) symmetric E4M3 quantisation of a bf16 activation",
     "n a multiple of 4 -- a lane owns four columns, so the store is one dword and the wave's is 128 contiguous bytes; group 128, the weight's scale group, not a knob; a ragged last group is written zero-padded",
     "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 128 columns)",
-    R4D_PRIO_ONLY, cQuantActFp8, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r4d_shape_quant_act_fp8),
+    R4D_PRIO_ONLY, cQuantActFp8, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r4d_shape_quant_act_fp8_op),
 
 ROW_DEV_NOTUNE("quant_act_fp8_g32", "quant_act_fp8", "quant",
     "per-(row, 32-column) symmetric E4M3 quantisation (mxfp8) of a bf16 activation",
     "n a multiple of 32, group 32; supports ue8m0=1 for power-of-two ceil E8M0 scaling",
     "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 32 columns)",
-    R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r4d_shape_quant_act_fp8),
+    R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr, r4d_shape_quant_act_fp8_op),
 
 /* The rotated twin, for the four-bit expert weight only. At E4M3 a rotation is slightly worse
  * (four exponent bits already carry the outliers it removes); at four bits, sixteen levels spent

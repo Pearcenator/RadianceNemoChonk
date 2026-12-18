@@ -476,8 +476,8 @@ int r3d_shape_quant_act_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc*
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
     const int64_t ng = scale_groups(n, gi(p, n_p, "group", 0));
     const RadOpdDesc list[] = {
-        opd(D, M, n), opd((uint32_t)RAD_F8E4M3, M, n), opd((uint32_t)RAD_F32, M, ng)
-    };                                                                /* x, q, scale */
+        opd(D, M, n), opd((uint32_t)RAD_F8E4M3, M, n), opd((uint32_t)RAD_F32, M, ng), opd_none()
+    };                                                                /* x, q, scale, live */
     R3D_PICK(list);
 }
 

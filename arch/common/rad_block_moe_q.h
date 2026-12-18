@@ -2000,6 +2000,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     RAD_ARCH_TRY(gq_exp.declare(b, g, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 false, rot && (!a8 || down_codebook_fp8), act_limit,
                                 c.swiglu_step != 0, c.swiglu_alpha));
+    /* The quantised down GEMM reads only the regular experts' sorted rows, which end at
+     * eoff[n_reg] (the protected experts' rows past it have their own pair), so the ungated
+     * clamped activation and its quantiser stop there (GateQuant::set_live). */
+    if (!c.cyclic6) gq_exp.set_live(b, w.eoff, n_reg);
     /* Fused routed gate_up + SiLU + FWHT-128 + int8 quantisation (moe_gemm_q_gated) when a single
      * two-class i8a8h cohort has no bias, no clamps, no protected experts, and 128-aligned width.
      * Eliminates the intermediate bf16 plane write/read and the gated_had_quant_i8g launch; unfused

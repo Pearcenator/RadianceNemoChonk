@@ -277,6 +277,13 @@ float ref_q8_row(const float* x, int64_t n, float* code);
 
 static inline const RadTensor* t_in(const RadArgs* a, int i) { return rad_arg_in(a, i); }
 static inline bool have(const RadArgs* a, int n) { return rad_args_have(a, n) != 0; }
+/* `rows` capped by an optional int32 `live` operand at index i (relu2_clamped, quant_act_fp8):
+ * rows at and past it are left unwritten. */
+static inline int64_t live_rows(const RadArgs* a, int i, int64_t rows) {
+    if (!a || i >= a->n_t || !a->t[i].data) return rows;
+    const int64_t lv = *(const int32_t*)a->t[i].data;
+    return lv < 0 ? 0 : lv < rows ? lv : rows;
+}
 
 /* ================================================================== parallel loops
  * OpenMP over whole outputs, with an if() clause: a loop with fewer than REF_PAR_MIN units of

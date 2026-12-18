@@ -70,13 +70,14 @@ int ref_quant_act_i8(const RadArgs* a, RadStream) {
 /* ------------------------------------------------------------------ quant_act_i8g / quant_act_fp8 */
 /* Group-scaled activation quantisation: per `group` contiguous elements a scale amax / top (1 for
  * an all-zero group), row-major codes. `top` is 127 for int8 (`i8g`) and 448 for E4M3 (`fp8`). */
-static int quant_act_group(const RadArgs* a, float top, bool ue8m0) {
+static int quant_act_group(const RadArgs* a, float top, bool ue8m0, int live_at = -1) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const int64_t n = p_int(a, "n", 0);
     if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = numel(x) / n;
+    int64_t rows = numel(x) / n;
     if (rows <= 0 || numel(q) < rows * n) return RAD_E_SHAPE;
+    if (live_at >= 0) rows = live_rows(a, live_at, rows);
 
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
@@ -338,7 +339,7 @@ int ref_dequant_w4(const RadArgs* a, RadStream) {
 
 /* ------------------------------------------------------------------ quant_act_fp8 */
 int ref_quant_act_fp8(const RadArgs* a, RadStream) {
-    return quant_act_group(a, 448.0f, p_int(a, "ue8m0", 0) != 0);
+    return quant_act_group(a, 448.0f, p_int(a, "ue8m0", 0) != 0, 3);
 }
 
 /* ------------------------------------------------------------- quant_cols_fp8 */

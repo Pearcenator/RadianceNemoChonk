@@ -74,8 +74,9 @@ __device__ __forceinline__ float relu2c(float v, float limit, float inv, int rou
 template <int V, class CH>
 __global__ __launch_bounds__(kThreads) void relu2_clamped_kernel(
     const uint16_t* x, uint16_t* y, long rows, long n, long xld,
-    long yld, float limit, float inv, int round) {
+    long yld, float limit, float inv, int round, const int32_t* live) {
     if (CH::on) r4d_chain_wait();
+    if (live) rows = min(rows, (long)max(*live, 0));   /* rows past the live count: unwritten */
     const long groups = n / V, total = rows * groups;
     for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < total;
          i += (long)gridDim.x * kThreads) {
@@ -264,6 +265,11 @@ extern "C" int r4d_rad_relu2_clamped(const RadArgs* a, RadStream stream) {
     const long long xld = r4d_rows_pitch(x, n, &xrows);
     if (yld < 0 || xld < 0) return R4D_NO(RAD_E_STRIDE);
     if (rows <= 0 || xrows < rows) return R4D_NO(RAD_E_SHAPE);
+    /* `live`: an int32 row count on the device; rows at and past it are left unwritten (a routed
+     * arm's rows past its experts' sorted rows, which nothing reads). */
+    const RadTensor* lv = r4d_opt(a, 2);
+    if (lv && lv->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+    const int32_t* live = lv ? (const int32_t*)lv->data : nullptr;
     const bool v8 = n % 8 == 0 && xld % 8 == 0 && yld % 8 == 0 && al16(x->data) && al16(y->data);
     const long total = rows * (v8 ? n / 8 : n);
     /* The reciprocal only where it is exact: a power of two whose inverse is a normal float. */
@@ -276,7 +282,7 @@ extern "C" int r4d_rad_relu2_clamped(const RadArgs* a, RadStream stream) {
 #define R4D_R2(V, CH)                                                                              \
     hipLaunchKernelGGL((relu2_clamped_kernel<V, CH>), dim3(grid_for(total)), dim3(kThreads), 0,  \
                        (hipStream_t)stream, (const uint16_t*)x->data, (uint16_t*)y->data,        \
-                       (long)rows, (long)n, (long)xld, (long)yld, lf, inv, round)
+                       (long)rows, (long)n, (long)xld, (long)yld, lf, inv, round, live)
     if (v8) { if (ch) R4D_R2(8, r4dchain); else R4D_R2(8, R4dUnchained); }
     else    { if (ch) R4D_R2(1, r4dchain); else R4D_R2(1, R4dUnchained); }
 #undef R4D_R2
