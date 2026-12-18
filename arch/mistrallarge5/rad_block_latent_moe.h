@@ -5,7 +5,9 @@
  * Ground truth is nemochonk-ref's verified spec, moe.md (cited as §n below), which reads Mistral's
  * vLLM fork (`ML5/` = vllm/models/mistral/mistral_large5/nvidia/).
  *
- *   NemoChonkMoe (`E`, §4)
+ *   NemoChonkMoe (`E`, §4), in issue order: the shared expert, then the routed arm
+ *     in         -> shared_experts.w1 -> relu2_clamped (c = 16, f32, one rounding, §3/§4.4)
+ *                -> shared_experts.w2                                                -> sout
  *     shortcut.x -> gemm_nt_f32 (gate, BF16 -> F32) -> router_sigmoid_topk          -> ids, ew
  *                   (router_biases F32 for selection only, unbiased sigmoid weights renormalised,
  *                    x routed_scale 3.16; MoeQ's sigmoid router over Config::router_k, §4.2)
@@ -14,11 +16,11 @@
  *                -> MoeQ: scatter, MXFP4 w1 (moe_gemm_q mxfp4a8, a_group 32), relu2_clamped
  *                   (c = 16, bf16-rounded clamp: the routed reference, §3), quant 32/ue8m0, MXFP4
  *                   w2, gather (weight after GEMM2, f32 sum, one bf16 rounding) into lat.x;
- *                   at world > 1 the all-reduce of that latent partial (MoeQ's own collective)
+ *                   at world > 1 the all-reduce of that latent partial (MoeQ's own collective;
+ *                   at three ranks and more, on decode and verify steps, one all_reduce2 of it
+ *                   and the shared expert's partial `sout` instead)
  *                -> rmsnorm (routed_expert_norm, eps 1e-5, over the latent)          -> ln
  *                -> routed_expert_up_proj (latent -> hidden, BF16 linear)            -> out
- *     in         -> shared_experts.w1 -> relu2_clamped (c = 16, f32, one rounding, §3/§4.4)
- *                -> shared_experts.w2                                                -> sout
  *     out += sout   (Config::combine; §4.5)
  *
  *   NemoChonkDense (`-`, §5)
@@ -164,6 +166,9 @@ struct NemoChonkRelu2Mlp {
     int64_t   embd = 0;
     bool      reduce = true;
     rad_op    op_ar = 0;
+    /* Steps of at most this many rows leave `out` this rank's partial: the caller reduces it with
+     * another message (NemoChonkMoe's all_reduce2). Set after declare. */
+    int64_t   merged_rows = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& g, int layer, const char* up_base,
                 const char* down_base, const char* src_up, const char* src_down, int64_t width,
@@ -199,7 +204,7 @@ struct NemoChonkRelu2Mlp {
         up.step(c, in, hup, T);
         act.step(c, hup, T);
         down.step(c, ff, out, T);
-        if (op_ar) RAD_ISSUE_N(c, op_ar, T * embd, brows(out, T), RAD_NONE);
+        if (op_ar && T > merged_rows) RAD_ISSUE_N(c, op_ar, T * embd, brows(out, T), RAD_NONE);
     }
 };
 
@@ -301,6 +306,10 @@ struct NemoChonkMoe {
     NemoChonkRelu2Mlp shared{};
     MoeQ              moe{};
     rad_op            op_add = 0;
+    /* all_reduce2 of the routed latent sum and the shared expert's partial, for steps of at most
+     * `merged_rows` rows (0: none); taller steps take the two reductions on their own. */
+    rad_op            op_ar2 = 0;
+    int64_t           merged_rows = 0;
 
     static int64_t pass_rows(const Geom& g, const Config& c) {
         return c.rows > 0 && c.rows < g.max_tok ? c.rows : g.max_tok;
@@ -464,6 +473,17 @@ struct NemoChonkMoe {
         }
         const RadWeightGroup grp = grp_layer(l);
 
+        /* ---- the shared expert over ffn_in (§4.4), first: its input is ready when the block
+         * starts, so its partial is there for the routed arm's collective to take with it. */
+        if (!cfg.reduce_shared && cfg.combine) return RAD_E_INVAL;   /* the add needs the sum */
+        shared.reduce = cfg.reduce_shared;
+        shared.merged_rows = 0;
+        RAD_ARCH_TRY(shared.declare(b, nm, g, l, nm.f("blk.%d.ffn_up_shexp", l),
+                                    nm.f("blk.%d.ffn_down_shexp", l),
+                                    nm.ckpt("%s.shared_experts.w1.weight", pre),
+                                    nm.ckpt("%s.shared_experts.w2.weight", pre), s.shared_ff,
+                                    s.clamp, w.in, w.sup, w.sff, w.sout));
+
         /* ---- routed_expert_down_proj: hidden -> latent over the shortcut, then the latent's
          * MXFP8 codes for the experts' first GEMM. */
         RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent, s.embd,
@@ -488,6 +508,34 @@ struct NemoChonkMoe {
         mw.h = w.lat;
         mw.route = w.shortcut.x;
         RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, false, false));
+        /* Both reductions in one collective at decode and verify heights: the shared expert's
+         * partial goes out with the routed latent sum (one launch and one handshake for two).
+         * At two ranks the junction already folds the shared reduction into its write, so this
+         * is for three and more; an exact wire only, so each sum is the one its own all_reduce
+         * gives. Where no device row serves it, both reductions stay where they are. */
+        op_ar2 = 0;
+        merged_rows = 0;
+        if (g.world > 2 && g.wire_exact) {
+            const int64_t R = ar_wide_write_rows(g);
+            op_ar2 = RAD_OP_OPT(b, "all_reduce2",
+                                RAD_PARAMS(RAD_INT("world_size", g.world),
+                                           RAD_RANGE("numel", s.latent + s.embd,
+                                                     R * (s.latent + s.embd)),
+                                           RAD_INT("n1", s.latent), RAD_INT("n2", s.embd),
+                                           RAD_STR("dtype", "bf16"), RAD_INT("exact", 1)),
+                                RAD_NOWEIGHTS);
+            if (op_ar2) {
+                const rad_buf io[2] = { w.lat.x, w.sout };
+                rad_op_reads(b, op_ar2, io, 2);
+                rad_op_writes(b, op_ar2, io, 2);
+                merged_rows = R;
+                /* Steps this short leave both partials to op_ar2 (MoeQ::issues_ar,
+                 * NemoChonkRelu2Mlp::merged_rows); taller ones reduce each where it was. */
+                moe.ar_out = true;
+                moe.ar_out_rows = R;
+                shared.merged_rows = R;
+            }
+        }
 
         /* ---- routed_expert_norm over the (whole) latent sum, then routed_expert_up_proj back to
          * the hidden width (§4.3; ML5/moe.py:421-429). */
@@ -506,14 +554,7 @@ struct NemoChonkMoe {
                                  { nm.ckpt("%s.routed_expert_up_proj.weight", pre) }, w.ln,
                                  w.out));
 
-        /* ---- the shared expert over ffn_in (§4.4), and the combine (§4.5). */
-        if (!cfg.reduce_shared && cfg.combine) return RAD_E_INVAL;   /* the add needs the sum */
-        shared.reduce = cfg.reduce_shared;
-        RAD_ARCH_TRY(shared.declare(b, nm, g, l, nm.f("blk.%d.ffn_up_shexp", l),
-                                    nm.f("blk.%d.ffn_down_shexp", l),
-                                    nm.ckpt("%s.shared_experts.w1.weight", pre),
-                                    nm.ckpt("%s.shared_experts.w2.weight", pre), s.shared_ff,
-                                    s.clamp, w.in, w.sup, w.sff, w.sout));
+        /* ---- the combine (§4.5). */
         op_add = 0;
         if (cfg.combine) {
             op_add = rw(b, RAD_OP(b, "add",
@@ -534,13 +575,16 @@ struct NemoChonkMoe {
 
 private:
     void step_impl(RadCtx* c, const RadBatch* batch, int64_t T) const {
+        const bool merged = T <= merged_rows;
+        shared.step(c, T);
         fc1.step(c, w.shortcut, w.lat.x, T);
         lat_q.step(c, T);
         if (batch) moe.step(c, batch);
         else       moe.step_rows(c, T);
+        if (merged)
+            RAD_ISSUE_N(c, op_ar2, T * (s.latent + s.embd), brows(w.lat.x, T), brows(w.sout, T));
         ln_nq.step(c, T, w_lnorm, w.lat.x, w.ln);
         fc2.step(c, w.ln, w.out, T);
-        shared.step(c, T);
         if (op_add)
             RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, s.embd),
                         brow_slice(w.sout, 0, T, s.embd), brow_slice(w.out, 0, T, s.embd));

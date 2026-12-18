@@ -802,6 +802,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.ffn_write.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
                                            write_src(nm, j, "ffn_connection"), m.y, u2, m.S));
         lay.ffn_write.red = u2 ? u2 : m.y;
+        if (u2) lay.ffn_write.red_done = lay.moe.merged_rows;
         pending = &lay.ffn_write;
     }
 

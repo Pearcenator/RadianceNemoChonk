@@ -150,6 +150,9 @@ struct WideWrite {
     /* `u` or `u2` when it is still this rank's partial and the junction sums it over the ranks
      * (the producing block's reduction off); 0 when both are already summed. Set after declare. */
     rad_buf    red = 0;
+    /* Steps of at most this many rows bring `red` already summed: its producer reduced it with a
+     * message of its own (NemoChonkMoe's all_reduce2). Set after declare, before the junction. */
+    int64_t    red_done = 0;
 
     /* `u2` 0 for a plain branch; the shortcut MoE passes its shared expert's output there. */
     int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c, int layer,
@@ -246,6 +249,7 @@ struct WideJunction {
     rad_op op_red = 0;   /* the all_reduce of the write's `red` in front, or 0 */
     rad_op op_arw = 0;   /* ar_wres_write_read_rmsnorm: the reduction and the fused form at once */
     rad_buf red = 0, red2 = 0;   /* the summed branch, and the write's other one (or 0) */
+    int64_t red_done = 0;        /* WideWrite::red_done */
     int64_t n_embd = 0;
 
     /* `rd1` with `rd0` only; `out` (the readout) alone. Declared where step() issues it. */
@@ -260,6 +264,7 @@ struct WideJunction {
         red = wr && g.world > 1 ? wr->red : 0;
         if (red && red != wr->u && red != wr->u2) return RAD_E_INVAL;
         red2 = !red ? 0 : red == wr->u ? wr->u2 : wr->u;
+        red_done = red ? wr->red_done : 0;
         const bool fuse = (!rd0 || rd0->fusable(g)) && (!rd1 || rd1->fusable(g)) &&
                           (!out || g.wadd == 0.0f);
         if (!fuse) {
@@ -285,7 +290,7 @@ struct WideJunction {
         if (rd1) { ws.push_back(rd1->logit); ws.push_back(rd1->gain); }
         /* The reduction folded in, where a device library serves it (two ranks): x = the summed
          * branch in u's place, the other branch (replicated) in u2's. */
-        if (red && g.world == 2 && rad_op_declared(b, "ar_wres_write_read_rmsnorm")) {
+        if (red && g.world == 2 && !red_done && rad_op_declared(b, "ar_wres_write_read_rmsnorm")) {
             std::vector<RadParam> pa = ps;
             pa.push_back(RAD_INT("world_size", g.world));
             op_arw = rad_decl_op_optional(b, "ar_wres_write_read_rmsnorm", pa.data(),
@@ -329,7 +334,7 @@ struct WideJunction {
                         r[1] ? RAD_W(r[1]->gain) : RAD_NONE, r[1] ? brows(r[1]->y(), T) : RAD_NONE);
             return;
         }
-        if (op_red) RAD_ISSUE_N(c, op_red, T * n_embd, brows(red, T), RAD_NONE);
+        if (op_red && T > red_done) RAD_ISSUE_N(c, op_red, T * n_embd, brows(red, T), RAD_NONE);
         if (!op) {
             if (w) w->step(c, T);
             if (r[0]) r[0]->step(c, T);

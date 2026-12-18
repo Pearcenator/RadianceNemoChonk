@@ -189,11 +189,11 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
     REQUIRE_EQ(r.declare(&b, nc_geom()), RAD_OK);
     const std::vector<std::string> want = {
         "rmsnorm", "rmsnorm",                                     /* the plugin's two inputs */
+        "gemm_nt", "relu2_clamped", "gemm_nt",                    /* the shared expert, first */
         "gemm_nt", "quant_act_fp8",                               /* down_proj, MXFP8 codes */
         "gemm_nt_f32", "router_sigmoid_topk",                     /* the router over shortcut */
         "moe_scatter", "moe_gemm_q", "relu2_clamped", "quant_act_fp8", "moe_gemm_q", "moe_gather",
         "rmsnorm", "gemm_nt",                                     /* latent norm, up_proj */
-        "gemm_nt", "relu2_clamped", "gemm_nt",                    /* the shared expert */
         "add" };
     const std::vector<std::string> got = op_names(b);
     if (join(got) != join(want)) fprintf(stderr, "    declared: %s\n", join(got).c_str());
@@ -219,8 +219,8 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
     CHECK(rg->reads.size() >= 1 && rg->reads[0] == r.w.shortcut.x);
 
     /* The latent projections are plain BF16 linears (§6.3), down over the shortcut. */
-    const RecOp* fc1 = nth_op(b, "gemm_nt", 0);
-    const RecOp* fc2 = nth_op(b, "gemm_nt", 1);
+    const RecOp* fc1 = nth_op(b, "gemm_nt", 2);
+    const RecOp* fc2 = nth_op(b, "gemm_nt", 3);
     CHECK_EQ(pint(fc1, "N"), 768);
     CHECK_EQ(pint(fc1, "K"), 3072);
     CHECK(fc1->reads.size() >= 1 && fc1->reads[0] == r.w.shortcut.x);
@@ -254,7 +254,7 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
     CHECK_EQ(pint(ed, "a_group"), 32);
     CHECK_EQ(join(find_map(b, nm_exp(1, 0).c_str())->src),
              std::string("layers.5.experts.0.w1.weight"));
-    const RecOp* ar = nth_op(b, "relu2_clamped", 0);
+    const RecOp* ar = nth_op(b, "relu2_clamped", 1);
     CHECK_NEAR(pflt(ar, "limit"), 16.0, 0);
     CHECK_EQ(pint(ar, "round"), 1);
     CHECK_EQ(pint(ar, "n"), 4096);
@@ -266,17 +266,18 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
     CHECK_NEAR(pflt(ln, "eps"), 1e-5, 1e-12);
     CHECK_EQ(join(find_map(b, "blk.1.ffn_latent_norm.weight")->src),
              std::string("layers.5.routed_expert_norm.weight"));
-    const RecOp* sa = nth_op(b, "relu2_clamped", 1);
+    const RecOp* sa = nth_op(b, "relu2_clamped", 0);
     CHECK(!param(sa, "round"));
     CHECK_EQ(pint(sa, "n"), 4096);
-    CHECK_EQ(pint(nth_op(b, "gemm_nt", 2), "N"), 4096);
-    CHECK_EQ(pint(nth_op(b, "gemm_nt", 3), "K"), 4096);
-    CHECK(nth_op(b, "gemm_nt", 2)->reads[0] == r.w.in.x);
+    CHECK_EQ(pint(nth_op(b, "gemm_nt", 0), "N"), 4096);
+    CHECK_EQ(pint(nth_op(b, "gemm_nt", 1), "K"), 4096);
+    CHECK(nth_op(b, "gemm_nt", 0)->reads[0] == r.w.in.x);
     CHECK_EQ(join(find_map(b, "blk.1.ffn_up_shexp.weight")->src),
              std::string("layers.5.shared_experts.w1.weight"));
     CHECK_EQ(join(find_map(b, "blk.1.ffn_down_shexp.weight")->src),
              std::string("layers.5.shared_experts.w2.weight"));
     CHECK_EQ(count_op(b, "all_reduce"), 0);
+    CHECK_EQ(count_op(b, "all_reduce2"), 0);
     CHECK_EQ(count_op(b, "act_mul"), 0);
     CHECK_EQ(find_b(b, "mistrallarge5_moe.latent.s")->d.shape[1], 768 / 32);
     CHECK_EQ(find_b(b, "mistrallarge5_moe.eff.s")->d.shape[1], 4096 / 32);
@@ -327,15 +328,26 @@ TEST(mistrallarge5_moe_expert_window_and_latent_reduce_before_the_norm) {
             CHECK(find_w(b, nm_exp(1, base + ne - 1)) != nullptr);
             if (base > 0) CHECK(find_w(b, nm_exp(1, base - 1)) == nullptr);
             if (base + ne < 512) CHECK(find_w(b, nm_exp(1, base + ne)) == nullptr);
-            /* Two collectives: the 768-wide latent's between the gather and the norm, then the
-             * tensor-parallel shared expert's over the hidden width after its w2. */
+            /* Two collectives: the tensor-parallel shared expert's over the hidden width after
+             * its w2, then the 768-wide latent's between the gather and the norm. At three
+             * ranks and more, steps of decode and verify height (8 sequences, no speculation:
+             * 8 rows) take both in one all_reduce2 in the latent's place instead. */
             REQUIRE_EQ(count_op(b, "all_reduce"), 2);
-            const RecOp* ar = find_op(b, "all_reduce");
-            CHECK_EQ(param(ar, "numel")->ival, 768);
-            CHECK_EQ(pint(ar, "world_size"), world);
-            const RecOp* sar = nth_op(b, "all_reduce", 1);
+            const RecOp* sar = find_op(b, "all_reduce");
             CHECK_EQ(param(sar, "numel")->ival, 3072);
             CHECK_EQ(pint(sar, "world_size"), world);
+            const RecOp* ar = nth_op(b, "all_reduce", 1);
+            CHECK_EQ(param(ar, "numel")->ival, 768);
+            CHECK_EQ(pint(ar, "world_size"), world);
+            const int64_t merged = world > 2 ? 8 : 0;
+            REQUIRE_EQ(count_op(b, "all_reduce2"), merged ? 1 : 0);
+            if (merged) {
+                const RecOp* a2 = find_op(b, "all_reduce2");
+                CHECK_EQ(pint(a2, "n1"), 768);
+                CHECK_EQ(pint(a2, "n2"), 3072);
+                CHECK_EQ(param(a2, "numel")->ihi, merged * (768 + 3072));
+                CHECK_EQ(pint(a2, "world_size"), world);
+            }
             /* The shared expert, ff / world a rank: w1 row-sharded, w2 column-sharded. */
             const RecWeight* su = find_w(b, "blk.1.ffn_up_shexp.weight");
             const RecWeight* sd = find_w(b, "blk.1.ffn_down_shexp.weight");
@@ -350,14 +362,20 @@ TEST(mistrallarge5_moe_expert_window_and_latent_reduce_before_the_norm) {
                 auto v = run_passes(b, moe_step, { k.get() }, rank, world);
                 CHECK_PASSES(b, v);
                 const std::vector<std::string> got = issued_ops(b, *v[0]);
-                CHECK_EQ(count_issued(got, "all_reduce"), 2);
-                const auto at = std::find(got.begin(), got.end(), "all_reduce") - got.begin();
+                const bool one = k->b.n_tok <= merged;
+                CHECK_EQ(count_issued(got, "all_reduce"), one ? 0 : 2);
+                CHECK_EQ(count_issued(got, "all_reduce2"), one ? 1 : 0);
+                /* The latent's (or the pair's) between the gather and the norm. */
+                const char* lat_ar = one ? "all_reduce2" : "all_reduce";
+                const auto at = std::find(got.rbegin(), got.rend(), lat_ar).base() - 1 - got.begin();
                 REQUIRE(at > 0 && (size_t)at + 1 < got.size());
                 CHECK_EQ(got[(size_t)at - 1], std::string("moe_gather"));
                 CHECK_EQ(got[(size_t)at + 1], std::string("rmsnorm"));
-                const auto at2 = std::find(got.begin() + at + 1, got.end(), "all_reduce") - got.begin();
-                REQUIRE((size_t)at2 < got.size());
-                CHECK_EQ(got[(size_t)at2 - 1], std::string("gemm_nt"));   /* the shared w2 */
+                if (!one) {
+                    const auto at2 = std::find(got.begin(), got.end(), "all_reduce") - got.begin();
+                    REQUIRE(at2 > 0 && at2 < at);
+                    CHECK_EQ(got[(size_t)at2 - 1], std::string("gemm_nt"));   /* the shared w2 */
+                }
             }
         }
     /* 512 experts do not split evenly over three ranks. */
