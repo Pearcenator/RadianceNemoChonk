@@ -232,3 +232,77 @@ TEST(mistrallarge5_two_and_four_ranks_speculate_and_follow_one_rank) {
         CHECK(worst < kLpTol);
     }
 }
+
+/* --draft-coupling on with --draft-depth adaptive (rad_block_ml5_mtp.h, coupled drafting): the
+ * head's logits through a top-8 shortlist (merged over the ranks' vocabulary slices at TP > 1) and
+ * mtp_couple_propose a round. At one, two and four ranks: a greedy request keeps the greedy
+ * proposal, so the tokens are the plain run's; a sampled request drafts from Q and verifies with
+ * the maximal coupling, so it drafts, accepts some, and returns the requested count. */
+TEST(mistrallarge5_coupled_adaptive_drafting_at_one_two_and_four_ranks) {
+    tiny::TempDir d("ml5_e2e_couple");
+    REQUIRE(d.ok());
+    const std::string ckpt = d / "nemochonk", rad = d / "nemochonk.rad";
+    REQUIRE(mkdir(ckpt.c_str(), 0755) == 0);
+    tiny::MistralLarge5 s;
+    s.gdp_heads = 4;
+    s.ffn = 512;
+    s.expert_ff = 512;
+    REQUIRE(tiny::write_mistrallarge5(ckpt, s));
+    std::string log;
+    REQUIRE_EQ(tiny::run({ RAD_E2E_CONVERT, ckpt, "-o", rad, "--recipe",
+                           std::string(RAD_E2E_RECIPES) + "/nemochonk-nano-native.recipe",
+                           "--kernels", "libref" },
+                         engine_env(), &log), 0);
+    constexpr int kN = 24;
+    const auto ps = prompts();
+    for (int tp : { 1, 2, 4 }) {
+        std::vector<std::string> base = { "--no-prefix-cache", "--max-num-seqs", "1" };
+        std::vector<std::string> env;
+        if (tp > 1) {
+            base.insert(base.end(), { "--tp", std::to_string(tp) });
+            env.push_back("RADIANCE_HOST_DEVICES=" + std::to_string(tp));
+        }
+        std::vector<std::vector<int32_t>> want;
+        {
+            Server plain;
+            plain.host_vram_mib = 2048;
+            auto a = base;
+            a.insert(a.end(), { "--num-speculative-tokens", "0" });
+            REQUIRE(plain.start(rad, a, env));
+            for (const auto& p : ps) want.push_back(tokens(post_json(plain.port, greedy(p, kN))));
+            CHECK_EQ(plain.stop(), 0);
+        }
+        Server cs;
+        cs.host_vram_mib = 2048;
+        auto a = base;
+        /* spechub serves the coupling's ops (its host rows beside libref here). */
+        a.insert(a.end(), { "--kernels", "libref,spechub", "--num-speculative-tokens", "3",
+                            "--draft-coupling", "on", "--draft-depth", "adaptive" });
+        REQUIRE(cs.start(rad, a, env));
+        CHECK(cs.log.find("MTP coupled LIVE") != std::string::npos);
+        int64_t drafted = 0, accepted = 0;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            const json r = post_json(cs.port, greedy(ps[i], kN));
+            const std::vector<int32_t> t = tokens(r);
+            if (t != want[i])
+                fprintf(stderr, "    tp %d prompt %zu\n      plain   %s\n      coupled %s\n", tp, i,
+                        show(want[i]).c_str(), show(t).c_str());
+            CHECK(t == want[i]);
+        }
+        for (size_t i = 0; i < ps.size(); ++i) {
+            json body = greedy(ps[i], kN);
+            body["temperature"] = 0.8;
+            body["seed"] = 11 + (int)i;
+            const json r = post_json(cs.port, body);
+            CHECK_EQ(tokens(r).size(), (size_t)kN);
+            drafted += std::max<int64_t>(timing(r, "draft_n"), 0);
+            accepted += std::max<int64_t>(timing(r, "draft_n_accepted"), 0);
+        }
+        fprintf(stderr, "    tp %d coupled sampled: drafted %lld, accepted %lld\n", tp,
+                (long long)drafted, (long long)accepted);
+        CHECK(drafted > 0);
+        CHECK(accepted > 0);
+        CHECK(drafted >= accepted);
+        CHECK_EQ(cs.stop(), 0);
+    }
+}

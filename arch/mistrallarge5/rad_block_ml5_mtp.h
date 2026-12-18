@@ -32,11 +32,21 @@
  * reference rounds the normalised value before it (the trunk's choice too); the fused add+norm's
  * f32 sums (r1, U + r1) are rounded to bf16 before the norm reads them; mtp_linear is a plain bf16
  * GEMM with f32 accumulation (the reference serves an MXFP8 re-quantisation, `qscale_weight`,
- * as it does for the trunk). */
+ * as it does for the trunk).
+ *
+ * Coupled drafting (--draft-coupling on, Wire::coupled; --draft-depth adaptive rides it): each
+ * pass's logits (the trunk's head, vocab-split at world > 1) go through row_topk 8 (global ids),
+ * at world > 1 an all_gather of the ranks' (id, value) pairs and row_topk_merge, so every rank holds
+ * the whole vocabulary's top 8; then mtp_couple_propose at the pass's round samples x ~ Q (the
+ * softmax of the shortlist) from the staged draw, or keeps the greedy proposal, into column 0 of
+ * `didx`, the declared proposal (pitch 8), and records Q in `mtp_couple_state` for the verify. A
+ * history pass carries round 1. Uncoupled, the sampler proposes from the logits as before. */
 #ifndef RAD_BLOCK_ML5_MTP_H
 #define RAD_BLOCK_ML5_MTP_H
 
 #include <arch/rad_linear.h>
+#include <arch/rad_draft_head.h>
+#include "rad_spechub.h"
 
 #include <cstdio>
 #include <string>
@@ -53,7 +63,9 @@ struct Ml5Mtp {
         rad_weight token = 0, head = 0;
         ActQ       act{}, route{};
         bool       images = false;   /* the trunk declares the vision tower: image rows merge here too */
+        bool       coupled = false;  /* --draft-coupling on: the shortlist and the coupled proposal */
     };
+    static constexpr int64_t kShortlist = 8;   /* the coupling's support (RadMtpCoupleState::ids) */
     static constexpr int kDepth = 3;   /* params.json mtp.depth; --num-speculative-tokens auto */
     static constexpr const char* kPre = "mtp_layers.0";
 
@@ -68,6 +80,10 @@ struct Ml5Mtp {
     rad_op op_resid = 0, op_sel_x = 0, op_back_x = 0, op_sel_r = 0, op_back_r = 0;
     rad_op op_final = 0, op_norm = 0, op_copy = 0, op_head = 0;
     NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
+    /* Coupled only: the shortlist, the coupling planes the engine binds by name, a propose a round. */
+    DraftTopK topk{};
+    rad_buf   didx = 0, dval = 0, dpair = 0, dgath = 0, couple_draws = 0, couple_state = 0;
+    rad_op    op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     mistrallarge5::ImageRows images{}; /* rad_block_vision.h (included first): the image rows (0: none) */
 
     /* The scope the head's declared names take: "mtp", under the model's own scope if any. */
@@ -187,12 +203,62 @@ struct Ml5Mtp {
                                RAD_WEIGHTS(w.head)),
                      { hidden }, { w.logits });
         if (!op_final || !op_norm || !op_copy || !op_head) return RAD_E_INVAL;
+        if (w.coupled) RAD_ARCH_TRY(declare_coupled(b));
         RadDrafterDecl dd{};
         dd.name = "mtp";
         dd.kind = RAD_DRAFT_SERIAL;
         dd.depth = (int)g.max_spec;
         dd.mask_token = -1;
+        if (w.coupled) {
+            dd.proposal = didx;
+            dd.proposal_pitch = kShortlist;
+        }
         return rad_declare_drafter(b, &dd);
+    }
+
+    /* The shortlist over a pass's head rows (at most one a sequence) and a propose a round. */
+    int declare_coupled(RadBuilder* b) {
+        if (g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS) {
+            fprintf(stderr, "radiance: mistrallarge5: --draft-coupling couples 1 to %d draft "
+                            "rounds; this deployment drafts %lld\n", RAD_MTP_COUPLE_MAX_ROUNDS,
+                    (long long)g.max_spec);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (!rad_op_declared(b, "mtp_couple_propose")) {
+            fprintf(stderr, "radiance: mistrallarge5: --draft-coupling on: no loaded kernel "
+                            "library serves mtp_couple_propose (spechub)\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        const int64_t S = g.max_seqs, R = kShortlist;
+        const bool split = g.world > 1;
+        didx = decl_b(b, nm.f("didx"), RAD_I32, { S, R });
+        dval = decl_b(b, nm.f("dval"), RAD_F32, { S, R });
+        if (!didx || !dval) return RAD_E_INVAL;
+        if (split) {
+            dpair = decl_b(b, nm.f("dpair"), RAD_F32, { S, 2 * R });
+            dgath = decl_b(b, nm.f("dgath"), RAD_F32, { S, g.world * 2 * R });
+            if (!dpair || !dgath) return RAD_E_INVAL;
+        }
+        RAD_ARCH_TRY(topk.declare_merge(b, g, S, g.n_vocab, R, "f32", "f32", split, w.logits,
+                                        didx, dval, dpair, dgath));
+        couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                              { S, (int64_t)RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
+        couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                              { g.max_spec, S, (int64_t)RAD_MTP_COUPLE_STATE_WORDS },
+                              RAD_BUF_PERSIST);
+        if (!couple_draws || !couple_state) return RAD_E_INVAL;
+        for (int rd = 1; rd <= (int)g.max_spec; ++rd) {
+            /* The whole vocabulary: the shortlist holds global ids, g.n_vocab is a rank's. */
+            op_couple[rd - 1] = rw(b, RAD_OP(b, "mtp_couple_propose",
+                                             RAD_PARAMS(RAD_RANGE("M", 1, S),
+                                                        RAD_INT("n_vocab", g.n_vocab_all),
+                                                        RAD_INT("round", rd),
+                                                        RAD_INT("max_rounds", g.max_spec)),
+                                             RAD_NOWEIGHTS),
+                                   { didx, dval, couple_draws }, { didx, couple_state });
+            if (!op_couple[rd - 1]) return RAD_E_INVAL;
+        }
+        return RAD_OK;
     }
 
     /* The rows a pass runs its MoE and head on: the proposal rows of a history pass, every row of
@@ -234,6 +300,17 @@ struct Ml5Mtp {
         RAD_ISSUE_N(c, op_norm, L, brows(tmp, L), RAD_W(norm), brows(out, L));
         RAD_ISSUE_N(c, op_copy, L, brows(out, L), brows(hidden, L));
         RAD_ISSUE_N(c, op_head, L, brows(hidden, L), RAD_W(w.head), brows(w.logits, L));
+        if (!w.coupled) return;
+        const int rd = batch->draft_pass < 0 ? 1 : batch->draft_pass;
+        if (rd < 1 || rd > (int)g.max_spec) {
+            rad_step_fail(c, "mistrallarge5: a coupled MTP pass outside the declared draft depth");
+            return;
+        }
+        topk.step_topk(c, L, w.logits, didx, dval, dpair);
+        topk.step_merge(c, L, dpair, dgath, didx, dval);
+        RAD_ISSUE_N(c, op_couple[rd - 1], L, brows(didx, L), brows(dval, L),
+                    praw(batch->seq_ids, RAD_I32, batch->n_seq), brows(couple_draws, L),
+                    RAD_B(couple_state));
     }
 
 private:

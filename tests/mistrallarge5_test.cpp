@@ -575,6 +575,69 @@ TEST(mistrallarge5_declares_and_steps_the_mtp_head) {
         }
 }
 
+/* --draft-coupling on (RadBuildCtx::draft_coupling): the head's logits through row_topk 8 over the
+ * rank's vocabulary slice (global ids), at world > 1 the all_gather of the pairs and
+ * row_topk_merge, then mtp_couple_propose a round; the drafter's proposal is the shortlist's
+ * column 0 at pitch 8, and the coupling planes the engine binds by name are declared at
+ * [rounds, seqs, state words] and [seqs, draw words]. The history pass carries round 1, each round
+ * its own propose. Without a library serving mtp_couple_propose the head refuses to declare
+ * rather than serve uncoupled. */
+TEST(mistrallarge5_couples_the_mtp_head) {
+    Chonk f;
+    for (int world : { 1, 2, 4 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            native_encs(b);
+            RadBuildCtx ctx = build_ctx(rank, world);
+            ctx.max_spec = 3;
+            ctx.draft_coupling = 1;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const int didx = buf_named(b, "mtp.didx");
+            REQUIRE(didx != 0);
+            CHECK_EQ((int)b.drafter.proposal, didx);
+            CHECK_EQ(b.drafter.proposal_pitch, (int64_t)8);
+            const int st = buf_named(b, "mtp.mtp_couple_state");
+            const int dr = buf_named(b, "mtp.mtp_couple_draws");
+            REQUIRE(st != 0 && dr != 0);
+            CHECK_EQ(b.bufs[(size_t)st - 1].d.rank, 3u);
+            CHECK_EQ(b.bufs[(size_t)st - 1].d.shape[0], (int64_t)3);
+            CHECK_EQ(b.bufs[(size_t)st - 1].d.shape[2], (int64_t)RAD_MTP_COUPLE_STATE_WORDS);
+            CHECK_EQ(b.bufs[(size_t)dr - 1].d.shape[1], (int64_t)RAD_MTP_COUPLE_DRAW_WORDS);
+            CHECK_EQ(count_ops(b, "mtp_couple_propose"), 3);
+            CHECK_EQ(count_ops(b, "row_topk"), 1);
+            CHECK_EQ(count_ops(b, "row_topk_merge"), world > 1 ? 1 : 0);
+            const RecOp* tk = find_op(b, "row_topk");
+            CHECK_EQ(pint(tk, "R"), 8);
+            if (world > 1) CHECK(param(tk, "vocab_off") != nullptr);
+            for (int rd = 1; rd <= 3; ++rd)
+                CHECK_EQ(pint(find_op(b, "mtp_couple_propose", rd - 1), "round"), rd);
+
+            auto ver = kit(b, {}, std::vector<int>(3, 4), 40);
+            auto his = history_pass(b, *ver);
+            auto r2 = round_pass(b, 3, 2);
+            auto r3 = round_pass(b, 3, 3);
+            auto v = run_passes(b, mistrallarge5::step, { ver.get(), his.get(), r2.get(), r3.get() },
+                                rank, world);
+            CHECK_PASSES(b, v);
+            REQUIRE(v.size() == 4);
+            CHECK_EQ(count_issued(issued_ops(b, *v[0]), "mtp_couple_propose"), 0);
+            for (size_t p = 1; p < 4; ++p) {
+                const auto is = issued_ops(b, *v[p]);
+                CHECK_EQ(count_issued(is, "row_topk"), 1);
+                CHECK_EQ(count_issued(is, "row_topk_merge"), world > 1 ? 1 : 0);
+                CHECK_EQ(count_issued(is, "mtp_couple_propose"), 1);
+            }
+        }
+    /* No library serves the propose: refused, not served uncoupled. */
+    RadBuilder b;
+    native_encs(b);
+    b.undeclared.insert("mtp_couple_propose");
+    RadBuildCtx ctx = build_ctx(0, 1);
+    ctx.max_spec = 3;
+    ctx.draft_coupling = 1;
+    CHECK(mistrallarge5::declare(&b, f.meta(), &ctx) != RAD_OK);
+}
+
 /* The head's part of the graph is the same at a sizing declare's smaller max_tok: the ops it
  * adds, by kind and parameter (ranges aside), at 4096 and at 256 rows. */
 TEST(mistrallarge5_mtp_head_is_the_same_at_sizing_declares) {

@@ -523,9 +523,9 @@ static WideWrite::Src write_src(Names& nm, int i, const char* conn) {
 static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     auto& g = m.g;
     const int l = (int)m.s.n_sub;
-    (void)ctx;
     Ml5Mtp::Wire w;
     w.images = m.vision.on;
+    w.coupled = ctx->draft_coupling != 0;
     w.final_hidden = m.final_hidden;
     w.logits = m.logits;
     w.branch = m.y;
