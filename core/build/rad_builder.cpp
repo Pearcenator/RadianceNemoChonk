@@ -254,14 +254,16 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         /* A view of another weight (`source` set) declared with fewer whole rows: a row
          * selection, which rad_weight_row_order names (finish refuses the view if it does not).
          * One plane of byte-or-wider elements, or several whose blocks are each one row (codes
-         * and their per-row group scales), so every plane's row r is the weight's row r. A
+         * of any width and their per-row group scales, so every such plane's row r is the
+         * weight's row r) beside tables every row shares, which the share carries whole. A
          * weight under its own name keeps the extent check. */
         const bool view = d->source && *d->source && std::strcmp(d->source, n.c_str()) != 0;
         bool row_planes = true;
         for (int q = 0; q < w.n_sel; ++q) {
             const RadEncPlane& pq = w.enc.plane[w.sel[q]];
-            row_planes = row_planes && pq.kind == RAD_PLANE_TILED && pq.block[0] == 1 &&
-                         rad_dtype_bits(pq.dtype) >= 8;
+            const bool rows = pq.kind == RAD_PLANE_TILED && pq.block[0] == 1 &&
+                              (w.n_sel > 1 || rad_dtype_bits(pq.dtype) >= 8);
+            row_planes = row_planes && (rows || (w.n_sel > 1 && pq.kind == RAD_PLANE_TABLE));
         }
         const int64_t lr = w.n_sel == 1 ? fr : sr, lc = w.n_sel == 1 ? fc : sc;
         const bool select = view && w.enc_known && whole && !reshape && row_planes &&
@@ -1117,9 +1119,15 @@ int Builder::weight_row_order(rad_weight h, const int32_t* order, int64_t n) {
                          "(RAD_SHARD_NONE, no stacked parts)", w.name.c_str());
         return RAD_E_INVAL;
     }
-    if (d.rank < 1 || n != d.shape[0] || rad_dtype_bits(d.dtype) < 8) {
+    /* Rows are moved as bytes: elements narrower than a byte only in a matrix whose rows are
+     * whole bytes (u2 codes of a 3072-wide head: 768 a row). */
+    int64_t row_elems = 1;
+    for (uint32_t i = 1; i < d.rank; ++i) row_elems *= d.shape[i];
+    const int bits = rad_dtype_bits(d.dtype);
+    const bool whole_bytes = bits >= 8 || (d.rank >= 2 && bits > 0 && row_elems * bits % 8 == 0);
+    if (d.rank < 1 || n != d.shape[0] || !whole_bytes) {
         err(RAD_E_SHAPE, "weight '%s': a row order of %lld rows over a declared dim 0 of %lld (%s); "
-                         "it names every row once, of whole-byte elements", w.name.c_str(),
+                         "it names every row once, of whole-byte rows", w.name.c_str(),
             (long long)n, d.rank >= 1 ? (long long)d.shape[0] : 0LL, rad_dtype_name(d.dtype));
         return RAD_E_SHAPE;
     }
