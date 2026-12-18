@@ -4,6 +4,7 @@
  * scales fold in F32 per 32 values, matching the reference grouping. */
 #include <hip/hip_runtime.h>
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_fp8_wmma.h"
@@ -560,8 +561,11 @@ struct MxStage {
     uint32_t s[SChunks];
     float sa;
 };
-template <int StageK, int ColTiles, bool AG32 = false>
-__global__ __launch_bounds__(128) void moe_mxfp4_expert_kernel(
+/* COMPACT: the grid's rows are the live experts (min(experts, T) of them, found by the small
+ * kernel's ballot scan) and one row for the tail, instead of a row for every expert of the
+ * window; a decode step routes a few dozen rows over hundreds of experts. */
+template <int StageK, int ColTiles, bool AG32, bool COMPACT>
+__device__ __forceinline__ void moe_mxfp4_expert_body(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
     using St = MxStage<StageK>;
@@ -573,15 +577,47 @@ __global__ __launch_bounds__(128) void moe_mxfp4_expert_kernel(
     __shared__ uint32_t ss[BN * KB];
     __shared__ float sa[16 * KS];
     __shared__ int src[16];
-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, e = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int colb = blockIdx.x * (BN * ColTiles);
-    if (e == m.experts) {
+    if (COMPACT ? (int)blockIdx.y == (int)gridDim.y - 1 : (int)blockIdx.y == m.experts) {
         const int r0 = offset[m.experts];
         for (long i = tid; i < (long)(m.T - r0) * BN * ColTiles; i += Threads) {
             const int n = colb + (int)(i % (BN * ColTiles));
             if (n < m.N) y[(long)(r0 + i / (BN * ColTiles)) * m.yr + n] = 0;
         }
         return;
+    }
+    int e = blockIdx.y;
+    if constexpr (COMPACT) {
+        __shared__ int pick;
+        // The offsets in the weight tile, whose bytes are free until the first stage.
+        int* offs = reinterpret_cast<int*>(bb);
+#pragma unroll
+        for (int q = 0; q < 5; ++q) {
+            const int x = tid + q * Threads;
+            if (x <= m.experts) offs[x] = offset[x];
+        }
+        __syncthreads();
+        if (wave == 0) {
+            int want = blockIdx.y, found = -1;
+            for (int base = 0; base < m.experts; base += 32) {
+                const int x = base + lane;
+                const bool live = x < m.experts && offs[x + 1] > offs[x];
+                const uint32_t mask = __builtin_amdgcn_ballot_w32(live);
+                const int n = __builtin_popcount(mask);
+                if (want < n) {
+                    const uint32_t below = mask & ((1u << lane) - 1u);
+                    found = base + __builtin_ctz(__builtin_amdgcn_ballot_w32(
+                                       live && __builtin_popcount(below) == want));
+                    break;
+                }
+                want -= n;
+            }
+            if (lane == 0) pick = found;
+        }
+        __syncthreads();
+        e = pick;
+        if (e < 0) return;
     }
     const int lo = offset[e], hi = offset[e + 1];
     if (lo >= hi) return;
@@ -710,6 +746,17 @@ __global__ __launch_bounds__(128) void moe_mxfp4_expert_kernel(
     }
 }
 
+/* The expert-major kernel around its body; CH as the small kernel's. */
+template <int StageK, int ColTiles, bool AG32 = false, bool COMPACT = false,
+          class CH = R4dUnchained>
+__global__ __launch_bounds__(128) void moe_mxfp4_expert_kernel(
+    const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
+    const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+    if (CH::on) r4d_chain_wait();
+    moe_mxfp4_expert_body<StageK, ColTiles, AG32, COMPACT>(a, as, w0, s0, w1, s1, sorted, offset, y, m);
+    if (CH::on) r4d_chain_done();
+}
+
 /* The small-M form at GLM's TP8 slices: expert-major with the same per-element sequence as the two
  * forms above, so their bytes. A verify pass of one stream routes 8 to 48 rows over as many
  * experts, and there those forms spend their time around the loads: an expert's block was a long
@@ -737,8 +784,8 @@ struct MxSmall {
     float sa[SAChunks];
     uint32_t ok, sa_ok;
 };
-template <int StageK, int ColTiles, bool AG32 = false>
-__global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
+template <int StageK, int ColTiles, bool AG32>
+__device__ __forceinline__ void moe_mxfp4_small_body(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
     using St = MxSmall<StageK, AG32>;
@@ -947,6 +994,18 @@ __global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
     }
 }
 
+/* The small-M kernel around its body. CH `r4dchain` is the chained form (r4d_chain.h), which a
+ * decode or verify step takes; the wrapper brackets the body (whose blocks return where their work
+ * ends) so every block reaches the done. */
+template <int StageK, int ColTiles, bool AG32 = false, class CH = R4dUnchained>
+__global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
+    const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
+    const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+    if (CH::on) r4d_chain_wait();
+    moe_mxfp4_small_body<StageK, ColTiles, AG32>(a, as, w0, s0, w1, s1, sorted, offset, y, m);
+    if (CH::on) r4d_chain_done();
+}
+
 int table(const RadTensor* t, uint32_t dtype, int bits, long experts, long n, long k, long* step,
           int* row) {
     if (!t || !t->data || t->rank != 3 || t->dtype != dtype || t->shape[0] < experts ||
@@ -1068,13 +1127,25 @@ int body(const RadArgs* a, RadStream stream) {
      * small_kernel for decode/verify (K divisible by 512) and pipelined 32x64 prefill_kernel for
      * M>=52 tokens. */
     const bool ag32_fast = m.ag32 && nn[0] == nn[1] && kk[0] == kk[1];
+    /* Steps of one or two token rows (the step's rows from y's routed rows: the args' M is the
+     * band's bound): the expert-major form takes its compact grid, a row of blocks a live expert
+     * (its offset table fits the 640 words the pick stages), and both decode forms their chained
+     * form. A verify pass's rows stay plain: at four rows a sequence (40 routed rows) the pick
+     * sits on every live block's path and the empty blocks it saves cost almost nothing, and
+     * NemoChonk-Nano's spec 3 step measured 1.9% slower with both. */
+    const bool decode = m.T / m.topk <= 2;
+    const bool compact = decode && m.experts < 5 * 128;
+    const bool chain = decode && r4d_geti_or(a, "chain", 0) != 0;
     if (ag32_fast && m.T <= 511 && kk[0] % 512 == 0) {
         const long rows = std::min<long>(m.experts, m.T) + 1;
-        return R4D_EMIT(stream, (moe_mxfp4_small_kernel<512, 1, true>),
-                        dim3(((long)m.N + 63) / 64, rows), dim3(128), 0,
-                        (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,
-                        w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,
-                        (uint16_t*)y->data, m);
+#define MX_SMALL32(CH)                                                                             \
+    R4D_EMIT(stream, (moe_mxfp4_small_kernel<512, 1, true, CH>),                                   \
+             dim3(((long)m.N + 63) / 64, rows), dim3(128), 0,                                      \
+             (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,             \
+             w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,              \
+             (uint16_t*)y->data, m)
+        return chain ? MX_SMALL32(r4dchain) : MX_SMALL32(R4dUnchained);
+#undef MX_SMALL32
     }
     /* The expert-major form up to a routed-row bound per projection (token rows: gate_up, sorted
      * rows: down), measured at GLM's TP8 slices: gate_up up to 768 rows, where the prefill form
@@ -1082,16 +1153,20 @@ int body(const RadArgs* a, RadStream stream) {
      * 2.2 times less often and wins by a quarter). Other shapes keep the decode band. A K of 256
      * takes 128 stages over four column tiles, a longer K the 256 stage over one. */
     if (m.T <= (tp8 ? (m.sorted_a ? 6143 : 768) : 511)) {
+        const long erows = compact ? std::min<long>(m.experts, m.T) + 1 : (long)m.experts + 1;
 #define MX_EXPERTS(KERNEL, C)                                                                      \
-    R4D_EMIT(stream, KERNEL, dim3(((long)m.N + 64 * C - 1) / (64 * C), m.experts + 1), dim3(128),  \
+    R4D_EMIT(stream, KERNEL, dim3(((long)m.N + 64 * C - 1) / (64 * C), erows), dim3(128),          \
              0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,          \
              w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,              \
              (uint16_t*)y->data, m)
+#define MX_EXPERTS_AT(SK, C, AG)                                                                   \
+    (!compact ? MX_EXPERTS((moe_mxfp4_expert_kernel<SK, C, AG, false, R4dUnchained>), C)           \
+     : chain  ? MX_EXPERTS((moe_mxfp4_expert_kernel<SK, C, AG, true, r4dchain>), C)                \
+              : MX_EXPERTS((moe_mxfp4_expert_kernel<SK, C, AG, true, R4dUnchained>), C))
         if (m.K <= 256)
-            return m.ag32 ? MX_EXPERTS((moe_mxfp4_expert_kernel<128, 4, true>), 4)
-                          : MX_EXPERTS((moe_mxfp4_expert_kernel<128, 4, false>), 4);
-        return m.ag32 ? MX_EXPERTS((moe_mxfp4_expert_kernel<256, 1, true>), 1)
-                      : MX_EXPERTS((moe_mxfp4_expert_kernel<256, 1, false>), 1);
+            return m.ag32 ? MX_EXPERTS_AT(128, 4, true) : MX_EXPERTS_AT(128, 4, false);
+        return m.ag32 ? MX_EXPERTS_AT(256, 1, true) : MX_EXPERTS_AT(256, 1, false);
+#undef MX_EXPERTS_AT
 #undef MX_EXPERTS
     }
     /* From 512 routed rows (past the expert-major band) the pipelined 32x64 prefill form at GLM's

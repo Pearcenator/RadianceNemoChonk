@@ -6587,10 +6587,15 @@ extern "C" int rad_kernel_chain(int i) {
          * coupled 134.52 -> 135.89 tok/s; ERNIE 5.5 IQ3RS TP4 on these libr4d rows, spec 7
          * adaptive 198.8 -> 205.6, spec 0 bit-identical; Qwen3.8-Flash-Next IQ5R TP2 (scatter)
          * 143.34 -> 143.50. ple_conv_w4_bf16 (+0.22 ms a NemoChonk step: its waiting blocks sit
-         * beside the gdp_in GEMM) and moe_gemm_mxfp4a8 (+2.04 ms: ~16k mostly empty expert
-         * blocks each wait and add) measured slower chained and stay out. */
+         * beside the gdp_in GEMM) measured slower chained and stays out. */
         "kv_store_fp8ds", "moe_scatter_i32",
         "dsa_index_store_fp8", "dsa_token_score_fp8", "dsa_token_select_i32",
+        /* The MXFP4 experts at one or two token rows: the expert-major form on its compact grid
+         * (a row of blocks a live expert, not one for each of the window's experts) and both
+         * decode forms chained. NemoChonk-Nano spec 0: TP4 113.3 -> 115.9 tok/s, TP2 77.8 ->
+         * 82.0; spec 3 coupled (verify stays plain) TP4 195.6 -> 195.5, TP2 135.9 -> 137.5;
+         * greedy tokens unchanged. */
+        "moe_gemm_mxfp4a8",
 };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
