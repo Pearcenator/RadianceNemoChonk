@@ -6684,12 +6684,13 @@ extern "C" int rad_kernel_chain(int i) {
          * tower in host memory), the step went from 13.52 to 12.76 ms without a drafter. The rows
          * it shares with other plugins follow below, each with its measurement. */
         "relu2_clamped_bf16", "relu2_clamped_had_quant_i8g", "relu2_clamped_had_quant_iq8r",
+        "wres_read_bf16", "wres_write_bf16",
         "wres_write_read_rmsnorm_bf16",
         "wres_write_read_rmsnorm_had_quant_i8g", "wres_write_read_rmsnorm_had_quant_iq8r",
         "gdp_update_k128_bf16", "gdp_o_norm_bf16",
         /* ...and its sparse-attention layers' query quantiser and attention (the indexer's rows,
          * which ERNIE 5.5 issues too, below) */
-        "dsa_quant_pow2_e4m3", "mqa_attn_sparse_h256_bf16",
+        "dsa_quant_pow2_e4m3", "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_fp8ds",
         /* ...and the two- and four-rank all-reduces fused with the junction behind them */
         "ar_wres_write_read_rmsnorm_bf16", "ar_wres_write_read_rmsnorm_4rank",
         "ar_wres_write_read_rmsnorm_had_quant_i8g", "ar_wres_write_read_rmsnorm_had_quant_iq8r",
@@ -6703,7 +6704,8 @@ extern "C" int rad_kernel_chain(int i) {
          * 143.34 -> 143.50. ple_conv_w4_bf16 (+0.22 ms a NemoChonk step: its waiting blocks sit
          * beside the gdp_in GEMM) measured slower chained and stays out. */
         "kv_store_fp8ds", "moe_scatter_i32",
-        "dsa_index_store_fp8", "dsa_token_score_fp8", "dsa_token_select_i32",
+        "dsa_index_store_fp8", "dsa_token_score_fp8",
+        "dsa_token_select_i32", "dsa_token_select_nemo_i32",
         /* The MXFP4 experts at one or two token rows: the expert-major form on its compact grid
          * (a row of blocks a live expert, not one for each of the window's experts) and both
          * decode forms chained. NemoChonk-Nano spec 0: TP4 113.3 -> 115.9 tok/s, TP2 77.8 ->

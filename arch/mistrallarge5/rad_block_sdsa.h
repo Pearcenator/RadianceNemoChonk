@@ -137,6 +137,8 @@ struct Sdsa {
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_knorm = 0, op_ikq = 0, op_idx_store = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
+    rad_op op_pf_wo = 0, op_pf_wo_v = 0;
+    int64_t pf_wo_v_rows = 2;
 
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
@@ -425,7 +427,7 @@ struct Sdsa {
         return RAD_OK;
     }
 
-    void step(RadCtx* ctx, const RadBatch* batch) const {
+    void step(RadCtx* ctx, const RadBatch* batch, bool allow_pf = true) const {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
@@ -448,6 +450,8 @@ struct Sdsa {
 
         /* 1-2. q | k | v, and K, V into the core cache before anything reads it. */
         qkv.step(ctx, w.in, w.qkv, T);
+        if (allow_pf && (batch->phase == RAD_PHASE_DECODE || batch->draft_pass != 0))
+            prefetch_beside(ctx, op_pf_wo_v && T >= pf_wo_v_rows ? op_pf_wo_v : op_pf_wo, wo.w, T);
         RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
                     bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
                     praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));

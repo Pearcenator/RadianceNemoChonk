@@ -146,6 +146,8 @@ struct GdpQ {
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
     rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_chunk = 0;
     rad_op     op_onorm = 0, op_ar = 0;
+    rad_op     op_pf_out = 0, op_pf_out_v = 0;
+    int64_t    pf_out_v_rows = 2, pf_out_seqs = 4;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
 
@@ -165,7 +167,7 @@ struct GdpQ {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    void step(RadCtx* c, const RadBatch* batch, bool allow_pf = true) const;
 };
 
 inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -296,7 +298,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     return RAD_OK;
 }
 
-inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
+inline void GdpQ::step(RadCtx* c, const RadBatch* batch, bool allow_pf) const {
     const RadKVGroupBatch *st = kv_batch(batch, kv_state), *cv = kv_batch(batch, kv_conv);
     if (!st || !cv || !st->state_index || !cv->state_index) {
         rad_step_fail(c, "mistrallarge5 GDP requires recurrent and convolution state indices");
@@ -353,10 +355,13 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
                          v = bcol(w.qkv, qd + kd, vd, rows), a = bcol(w.ab, 0, H, rows),
                          bb = bcol(w.ab, H, H * cfg.householder, rows);
         const RadOperand idx = praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch);
-        if (verify)
+        if (verify) {
+            if (allow_pf && P == 0 && seqs <= pf_out_seqs)
+                prefetch_beside(c, op_pf_out_v && T >= pf_out_v_rows ? op_pf_out_v : op_pf_out,
+                                out.w, T);
             RAD_ISSUE_N(c, op_update, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                         kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows));
-        else
+        } else
             RAD_ISSUE_N(c, op_chunk, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                         kv_cache(kv_state, layer), idx, cu, init, brows(w.core, rows));
     }

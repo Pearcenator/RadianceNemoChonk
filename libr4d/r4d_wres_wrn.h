@@ -264,6 +264,8 @@ __device__ __forceinline__ void wrn_row(const WrnArgs& A, long row) {
         }
         ssum[p] = v;
     }
+    /* WrnLds aliases rowbuf over red[][]; wait for every wave's red read before port 0 stages rowbuf. */
+    if constexpr (SUB > 0) __syncthreads();
 #pragma unroll
     for (int p = 0; p < PORTS; ++p) {
         const float sc = 1.0f / sqrtf(ssum[p] / (float)n + A.eps);
