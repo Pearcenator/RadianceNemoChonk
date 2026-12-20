@@ -1,3 +1,8 @@
+> [!WARNING]
+> **Archived — Consolidated into [Pearcenator/RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab)**
+>
+> This standalone Mistral 5 NemoChonk (Nano 95B & Flash 422B) fork is no longer actively maintained. All active TP4 `mistrallarge5` patches, width-split MoE, `IQ3R-S` support, and verified 4× R9700 presets (`configs/tp4-nemochonk-nano-allvram.yaml`, `configs/tp4-nemochonk-flash-256gib.yaml`) now live in **[Pearcenator/RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab)** on Radiance v2.11.0 (ABI 52).
+
 # radiance
 
 > **This fork** adds full `mistrallarge5` TP1/TP2/TP4 serving, width-split MoE, `IQ3R-S` experts, and RDNA4 superopts for **NemoChonk-Nano-95B-A7B-Preview** (`319.2 tok/s`) and **NemoChonk-Flash-422B-A24B-Preview** (`138.4 tok/s`): see [`docs/NEMOCHONK.md`](docs/NEMOCHONK.md), ready-to-run presets under [`configs/`](configs/), and `.rad` containers at [Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD](https://huggingface.co/Pearcenator/NemoChonk-Nano-95B-IQ8R-Head-TP4-RAD) and [Pearcenator/NemoChonk-Flash-422B-IQ3R-S-RAD](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-S-RAD).
